@@ -1,0 +1,79 @@
+HakiOS on Xiaomi MIX 4 (odin) - development source snapshot
+Copyright (c) 2025-2026 the HakiOS authors
+
+This repository is a source-code snapshot. It contains no Apple system images
+(IPSW, APFS), no vendor firmware, no boot images, no device dumps and no other
+binaries. Everything here is text: patches, configuration, scripts,
+documentation, manifests and license texts.
+
+License map for this snapshot
+=============================
+
+licenses/HakiOS-LICENSE is the upstream HakiOS license statement and is written
+for the upstream HakiOS tree (xnu/, drivers/, userland/, xnuloader/). In this
+snapshot the paths map as follows.
+
+APSL 2.0 - Apple Public Source License 2.0
+(full text: licenses/HakiOS-LICENSE.APSL)
+  patches/01-hakios-kernel.patch
+      diffs against drivers/ and xnu/files/ of oosexgang/hakios-xnu-kernel, a
+      derivative of Apple XNU. Base commit: manifests/upstream-commits.txt.
+      The modifications are published here as source under APSL 2.0; Apple's
+      notices stay in the upstream files they belong to, as stated in
+      licenses/HakiOS-LICENSE. The upstream base source is fetched separately
+      and is not part of this repository.
+
+MIT
+(full text: the MIT section of licenses/HakiOS-LICENSE)
+  patches/02-hakios-userland.patch, patches/04-hakios-diagnostics.patch
+      diffs against userland/ of HakiOS
+  patches/03-hakios-xnuloader.patch
+      diffs against xnuloader/ of HakiOS
+  device/, scripts/, docs/, manifests/, README.md, UPLOAD.md, NOTICE
+      HakiOS's own device layer, tooling and documentation
+  Copyright (c) 2025-2026 the HakiOS authors.
+
+BSD-2-Clause-Patent
+(full texts: licenses/Mu-Silicium-LICENSE, licenses/Mu_Basecore-LICENSE)
+  patches/05-mu-silicium.patch, patches/06-mu-basecore.patch, uefi-overlay/
+      diffs and new files for Mu-Silicium and Project Mu's Mu_Basecore
+      (Microsoft, TianoCore and contributors). Modified files keep their
+      upstream SPDX notices; new files under uefi-overlay/ carry the upstream
+      BSD-2-Clause-Patent SPDX identifier where they are derived from it.
+
+MIT (Mesa)
+  patches/odin-a660-skip-restore-mode.patch, patches/odin-disable-a660-binning.patch
+      changes to Mesa 25.0.7, src/gallium/drivers/freedreno/a6xx/. Mesa is
+      fetched separately at build time and stays under its own license; these
+      are patch files only.
+
+Third-party inventory and pending review
+========================================
+
+licenses/HakiOS-THIRD_PARTY_LICENSES.md lists every third-party component the
+upstream HakiOS tree redistributes or fetches, and marks the items that are not
+asserted to be cleared for redistribution. None of those "to verify" items are
+present in this snapshot: the vendor UEFI driver binaries, the FocalTech
+firmware header, the metal2vulkan patch (GPL-2.0-or-later OR
+LGPL-3.0-or-later), the HakiosMetalCA.m-derived plug-in and all prebuilt
+binaries are absent. There is no COMPLIANCE.md in this snapshot; the
+pending-review items in the inventory are outside what is published here.
+
+Not in this repository (kept locally by the author, not redistributed here)
+===========================================================================
+- Apple system userland from an IPSW, system-gl.apfs and root APFS images.
+- Experimental boot images (*.img), UEFI firmware images (*.fd), raw device
+  trees, partition dumps, crash logs and photos.
+- Qualcomm/Xiaomi GPU, Wi-Fi, DSP, modem, haptics and camera firmware.
+Do not add these to the repository or its releases without confirming
+redistribution rights; see UPLOAD.md.
+
+Upstreams and base commits: manifests/upstream-commits.txt.
+Build dependencies and reproduction limits: docs/SOURCE-AND-BUILD.md.
+
+---
+中文说明：本文件是许可证映射。patches/01 是 XNU 衍生物，按 APSL 2.0；
+patches/02-04 属于 HakiOS 自有代码，按 MIT；patches/05-06 与 uefi-overlay/
+属于 Mu-Silicium / Mu_Basecore，按 BSD-2-Clause-Patent；patches/odin-* 是
+Mesa 补丁，按 MIT；device/、scripts/、docs/、manifests/ 等本仓库自有内容按
+MIT。仓库只含源码文本与补丁，不含 Apple 系统镜像、厂商固件或启动镜像。
