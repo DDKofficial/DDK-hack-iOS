@@ -23,6 +23,12 @@ APSL 2.0 - Apple Public Source License 2.0
       licenses/HakiOS-LICENSE. The upstream base source is fetched separately
       and is not part of this repository.
 
+      The only file this patch creates, drivers/input/hakios.fts.c, carries
+      the APSL 2.0 Exhibit A notice (licenses/HakiOS-LICENSE.APSL) in its
+      header, as Section 2.2(b) requires of the modifications published here.
+      The upstream tree states the same license at repository level and its
+      other added files generally do not repeat the notice per file.
+
 MIT
 (full text: the MIT section of licenses/HakiOS-LICENSE)
   patches/02-hakios-userland.patch, patches/04-hakios-diagnostics.patch
@@ -77,3 +83,5 @@ patches/02-04 属于 HakiOS 自有代码，按 MIT；patches/05-06 与 uefi-over
 属于 Mu-Silicium / Mu_Basecore，按 BSD-2-Clause-Patent；patches/odin-* 是
 Mesa 补丁，按 MIT；device/、scripts/、docs/、manifests/ 等本仓库自有内容按
 MIT。仓库只含源码文本与补丁，不含 Apple 系统镜像、厂商固件或启动镜像。
+patches/01 新增的 drivers/input/hakios.fts.c 头部带有 APSL 2.0 Exhibit A
+声明（该许可第 2.2(b) 条要求）。

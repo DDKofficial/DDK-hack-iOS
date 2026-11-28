@@ -1571,10 +1571,32 @@ index 63d10a41296407857bf60649c74975206f70ada0..5fb52e52e9eceee1ea3c8977891303ae
  	help    the power and volume keys, read from the PMIC through the SPMI arbiter (buttons=1)
 diff --git a/drivers/input/hakios.fts.c b/drivers/input/hakios.fts.c
 new file mode 100644
-index 0000000000000000000000000000000000000000..aa5737d697601d28bf51513d16ace571ea41db0e
+index 0000000000000000000000000000000000000000..85695a7786cb4a981ca3dbeef5743eacd98d881b
 --- /dev/null
 +++ b/drivers/input/hakios.fts.c
-@@ -0,0 +1,932 @@
+@@ -0,0 +1,954 @@
++/*
++ * Copyright (c) 2025-2026 the HakiOS authors.  All rights reserved.
++ *
++ * Portions Copyright (c) 1999-2003 Apple Computer, Inc. All Rights
++ * Reserved.
++ *
++ * This file contains Original Code and/or Modifications of Original Code
++ * as defined in and that are subject to the Apple Public Source License
++ * Version 2.0 (the 'License'). You may not use this file except in
++ * compliance with the License. Please obtain a copy of the License at
++ * http://www.opensource.apple.com/apsl/ and read it before using this
++ * file.
++ *
++ * The Original Code and all software distributed under the License are
++ * distributed on an 'AS IS' basis, WITHOUT WARRANTY OF ANY KIND, EITHER
++ * EXPRESS OR IMPLIED, AND APPLE HEREBY DISCLAIMS ALL SUCH WARRANTIES,
++ * INCLUDING WITHOUT LIMITATION, ANY WARRANTIES OF MERCHANTABILITY,
++ * FITNESS FOR A PARTICULAR PURPOSE, QUIET ENJOYMENT OR NON-INFRINGEMENT.
++ * Please see the License for the specific language governing rights and
++ * limitations under the License.
++ */
++
 +/*
 + * The touch screen of the Xiaomi MIX 4 (odin): an STMicroelectronics FingerTipS controller on the SPI
 + * bus of the SoC's serial engine 11, as a source of touches for /dev/hakios-touch (sys/hakios.input.h).
