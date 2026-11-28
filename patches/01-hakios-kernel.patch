@@ -1,0 +1,2631 @@
+diff --git a/drivers/core/hakios.stubs.c b/drivers/core/hakios.stubs.c
+index ed5ca7f8cdbeaee5bfdd6e7bd1eac5604702b885..fcae103488f989dc23b8dd075951ec584cd78ebd 100644
+--- a/drivers/core/hakios.stubs.c
++++ b/drivers/core/hakios.stubs.c
+@@ -41,6 +41,13 @@ void hakios_virtio_input_init(void) {}
+ void hakios_goodix_init(void) {}
+ #endif
+ 
++#ifndef HAKIOS_FTS
++void hakios_fts_init(void) {}
++#endif
++#ifndef HAKIOS_FTS
++void hakios_fts_open(void) {}
++#endif
++
+ #ifndef HAKIOS_BUTTONS
+ void hakios_buttons_init(void) {}
+ #endif
+diff --git a/drivers/gpu/hakios.adreno.c b/drivers/gpu/hakios.adreno.c
+index 3f1f97a6a6813937dd8256cd96b37bba2dcc28f7..ee61766482a48535f77373f3b51315f4cad647dd 100644
+--- a/drivers/gpu/hakios.adreno.c
++++ b/drivers/gpu/hakios.adreno.c
+@@ -104,6 +104,7 @@
+ extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
+ extern vm_offset_t ml_io_map_wcomb(vm_offset_t phys_addr, vm_size_t size);
+ extern uint64_t kvtophys(vm_offset_t va);       /* pmap_paddr_t */
++extern vm_offset_t phystokv(uint64_t pa);
+ 
+ static uint32_t last_step, skip_steps, pause_ms = 2200, fine, watch_seconds = 20;
+ static uint32_t step;                   /* the one being performed */
+@@ -696,7 +697,10 @@ step_clocks(void)
+  * clk-debug.c (mainline Linux has no counterpart).
+  */
+ #define GCC_DEBUG_MUX           0x62000         /* [9:0] which clock goes to the counter */
+-#define GCC_DEBUG_MUX_GPUCC     0x146           /* ... the debug output of the GPU's clock controller */
++#define GCC_DEBUG_MUX_GPUCC     0x153           /* ... the debug output of the GPU's clock
++                                                 * controller; the vendor's debugcc-lahaina.c
++                                                 * has 0x153 for "gpu_cc_debug_mux" (0x146
++                                                 * is debugcc-yupik.c's, wrong for SM8350) */
+ #define GCC_DEBUG_DIV           0x62004         /* [3:0] divider - 1; both controllers divide by 2 */
+ #define GCC_DEBUG_CBCR          0x62008
+ #define GCC_XO_DIV4_CBCR        0x6200c         /* the counter's time base: the crystal / 4, 4.8 MHz */
+@@ -812,12 +816,18 @@ measure_clocks(void)
+ 
+ 	announce("measure the GPU block's clocks with the SoC's frequency counter (debug registers at gcc 0x162000.., "
+ 	    "gpucc 0x3d910fc, 0x3d91100, 0x3d91568)");
+-	hz = measure(GPUCC_DEBUG_CXO);
+-	if (hz == MEASURE_FAILED) {
+-		printf("adreno: %u: the counter did not finish: it cannot be used as it is set up here\n", step);
+-		return false;
++	/*
++	 * The crystal first, since its rate is known: cxo_aon (0x0b) runs off the always-on
++	 * branch of the GPU clock controller; cxo (0x1b) is the gpu_cc_cxo_clk branch, which
++	 * CX power may still be gating this early, so it is only tried when the always-on one
++	 * does not show 19.2 MHz.  Either of them proving it is enough to believe the counter.
++	 */
++	hz = measure(GPUCC_DEBUG_CXO_AON);
++	printf("adreno: %u: measured: cxo_aon runs at %u Hz (the crystal: 19200000)\n", step, hz);
++	if (hz < 18600000 || hz > 19800000) {
++		hz = measure(GPUCC_DEBUG_CXO);
++		printf("adreno: %u: measured: cxo runs at %u Hz\n", step, hz);
+ 	}
+-	printf("adreno: %u: measured: cxo runs at %u Hz (the crystal: 19200000)\n", step, hz);
+ 	if (hz < 18600000 || hz > 19800000) {
+ 		printf("adreno: %u: the counter does not show the crystal's rate: nothing it says can be used\n", step);
+ 		return false;
+@@ -2731,17 +2741,17 @@ step_core_start(void)
+ 	put(&gpu, "cp_roq_thresholds_1", CP_ROQ_THRESHOLDS_1, 0x8040362c);
+ 	put(&gpu, "cp_lpac_prog_fifo_size", CP_LPAC_PROG_FIFO_SIZE, 0x20);
+ 	put(&gpu, "cp_mem_pool_size", CP_MEM_POOL_SIZE, 128);
+-	put(&gpu, "pc_dbg_eco_cntl", PC_DBG_ECO_CNTL, 0x00200200);
++	put(&gpu, "pc_dbg_eco_cntl", PC_DBG_ECO_CNTL, 0x00300200);
+ 	put(&gpu, "cp_ahb_cntl", CP_AHB_CNTL, 1);
+ 	/*
+ 	 * How textures in the GPU's own tiled and compressed layouts are laid out in memory (Linux's
+-	 * a6xx_calc_ubwc_config, a6xx_set_ubwc_config for this GPU: highest bank bit 14, and the
++	 * a6xx_calc_ubwc_config, a6xx_set_ubwc_config for A660: highest bank bit 16, and the
+ 	 * rest as below); Mesa is told the same (hakios_gpu_parameter()).
+ 	 */
+-	put(&gpu, "rb_nc_mode_cntl", GPU_WORD(0x8e08), 1u << 11 | 1u << 4 | 1u << 1);
+-	put(&gpu, "tpl1_nc_mode_cntl", GPU_WORD(0xb604), 1u << 1);
+-	put(&gpu, "sp_nc_mode_cntl", GPU_WORD(0xae02), 2u << 4 | 1u << 1);
+-	put(&gpu, "uche_mode_cntl", GPU_WORD(0x0e01), 1u << 21);
++	put(&gpu, "rb_nc_mode_cntl", GPU_WORD(0x8e08), 1u << 11 | 1u << 4 | 3u << 1);
++	put(&gpu, "tpl1_nc_mode_cntl", GPU_WORD(0xb604), 3u << 1);
++	put(&gpu, "sp_nc_mode_cntl", GPU_WORD(0xae02), 2u << 4 | 3u << 1);
++	put(&gpu, "uche_mode_cntl", GPU_WORD(0x0e01), 3u << 21);
+ 	put(&gpu, "rbbm_nc_mode_cntl", GPU_WORD(0x0534), 1);
+ 	put(&gpu, "rbbm_perfctr_cntl", RBBM_PERFCTR_CNTL, 1);
+ 	put(&gpu, "rbbm_interface_hang_int_cntl", RBBM_INTERFACE_HANG_INT_CNTL, 1u << 30 | 0x1fffff);
+@@ -3168,7 +3178,7 @@ hakios_adreno_quiesce(void)
+  * far it has got (a "fence": a submission's number, written by the core when it is through
+  * with it). The caller holds one lock around all of these.
+  */
+-#define GPU_CHIP_ID             0x06030500ull   /* dt: qcom,chipid */
++#define GPU_CHIP_ID             0x06060001ull   /* odin SM8350 / A660; not the inherited SC7280 profile */
+ #define GPU_ADDRESSES_START     0x20000000ull   /* above everything the steps use; below 4 GB, as Linux keeps them */
+ #define GPU_ADDRESSES_SIZE      0xe0000000ull
+ #define GPU_FENCE_AT            0x40            /* in the scratch page */
+@@ -3181,6 +3191,14 @@ hakios_adreno_quiesce(void)
+ #define CP_IB1_REM_SIZE         GPU_WORD(0x092a)
+ #define CP_IB2_BASE             GPU_WORD(0x092b)
+ #define CP_IB2_REM_SIZE         GPU_WORD(0x092d)
++#define CP_IB1_DWORDS           GPU_WORD(0x0943)
++#define CP_IB2_DWORDS           GPU_WORD(0x0944)
++#define CP_ROQ_AVAIL_RB         GPU_WORD(0x0948)
++#define CP_ROQ_AVAIL_IB1        GPU_WORD(0x0949)
++#define CP_ROQ_AVAIL_IB2        GPU_WORD(0x094a)
++#define RBBM_STATUS1            GPU_WORD(0x0211)
++#define RBBM_STATUS2            GPU_WORD(0x0212)
++#define RBBM_STATUS3            GPU_WORD(0x0213)
+ #define CP_INDIRECT_BUFFER      0x3f
+ #define EVENT_INVALIDATE_DEPTH  0x18
+ #define EVENT_INVALIDATE_COLOR  0x19
+@@ -3257,7 +3275,9 @@ bool
+ hakios_gpu_parameter(uint32_t which, uint64_t *value)
+ {
+ 	switch (which) {
+-	case 0x01:                              /* GPU_ID: none, the chip ID says it */
++	case 0x01:                              /* GPU_ID: A660 */
++		*value = 660;
++		return true;
+ 	case 0x06:                              /* GMEM_BASE */
+ 	case 0x08:                              /* PP_PGTABLE */
+ 	case 0x09:                              /* FAULTS */
+@@ -3266,7 +3286,7 @@ hakios_gpu_parameter(uint32_t which, uint64_t *value)
+ 		*value = 0;
+ 		return true;
+ 	case 0x02:                              /* GMEM_SIZE */
+-		*value = 512 * 1024;
++		*value = 1536 * 1024;
+ 		return true;
+ 	case 0x03:                              /* CHIP_ID, with the speed bin above it */
+ 		*value = GPU_CHIP_ID | (uint64_t)speed_bin << 32;
+@@ -3280,8 +3300,8 @@ hakios_gpu_parameter(uint32_t which, uint64_t *value)
+ 	case 0x07:                              /* PRIORITIES */
+ 		*value = 1;
+ 		return true;
+-	case 0x10:                              /* HIGHEST_BANK_BIT */
+-		*value = 14;
++	case 0x10:                              /* HIGHEST_BANK_BIT: matches A660 UBWC registers */
++		*value = 16;
+ 		return true;
+ 	case 0x12:                              /* UBWC_SWIZZLE */
+ 		*value = 6;
+@@ -3344,6 +3364,79 @@ hakios_gpu_address_free(uint64_t address, uint64_t size)
+ 	}                                       /* (or else these addresses are lost) */
+ }
+ 
++
++/*
++ * The table an entry of one of a space's tables leads to.
++ */
++static uint64_t *
++space_table(struct gpu_space *space, uint64_t entry)
++{
++	uint64_t phys = entry & PTE_ADDRESS;
++
++	for (uint32_t i = 0; i < space->table_count; i++) {
++		if (space->tables[i].phys == phys) {
++			return space->tables[i].table;
++		}
++	}
++	return NULL;
++}
++
++/*
++ * An address of the 3D core's, as memory of ours: the page tables are ours in memory, so this is
++ * a walk of them, three levels down to the page.  The client's command buffers are mapped here,
++ * and so are the ones made by this program: either way the words the core is standing in can be
++ * read, whether or not this side still has a handle on the buffer.
++ */
++uint64_t
++hakios_gpu_translate(uint64_t address)
++{
++	struct gpu_space *space = &core_space;
++	uint64_t entry, *level2, *level3;
++
++	if (space->root == NULL || (address >> 39) != 0) {
++		return 0;
++	}
++	entry = space->root[address >> 30 & 0x1ff];
++	if ((entry & 1) == 0 || (level2 = space_table(space, entry)) == NULL) {
++		return 0;
++	}
++	entry = level2[address >> 21 & 0x1ff];
++	if ((entry & 1) == 0 || (level3 = space_table(space, entry)) == NULL) {
++		return 0;
++	}
++	entry = level3[address >> 12 & 0x1ff];
++	if ((entry & PTE_PAGE) == 0 || (entry & PTE_ADDRESS) == 0) {
++		return 0;
++	}
++	return (entry & PTE_ADDRESS) | (address & 0xfff);
++}
++
++/* Copy a GPU virtual range page by page; neighboring GPU pages may not be contiguous in RAM. */
++bool
++hakios_gpu_copy(uint64_t address, uint32_t *destination, uint32_t words)
++{
++	uint32_t copied = 0;
++
++	while (copied < words) {
++		uint64_t physical = hakios_gpu_translate(address + (uint64_t)copied * sizeof(uint32_t));
++		uint32_t page_words, take;
++		const uint32_t *source;
++
++		if (physical == 0) {
++			return false;
++		}
++		page_words = (uint32_t)((0x1000 - (physical & 0xfff)) / sizeof(uint32_t));
++		take = words - copied < page_words ? words - copied : page_words;
++		source = (const uint32_t *)(uintptr_t)phystokv(physical);
++		if (source == NULL) {
++			return false;
++		}
++		memcpy(destination + copied, source, (size_t)take * sizeof(uint32_t));
++		copied += take;
++	}
++	return true;
++}
++
+ /* One 4K page of ours at an address of the 3D core's; after the last of a buffer's, hakios_gpu_mapped(). */
+ bool
+ hakios_gpu_map(uint64_t address, uint64_t phys, bool read_only)
+@@ -3525,6 +3618,147 @@ hakios_gpu_report(const char *why)
+ 	}
+ }
+ 
++/*
++ * A submission has not come back. The first question is whether the 3D core is asleep rather than
++ * stuck: the GMU votes the core's rail by itself from step 17 on, and a core with no power does not
++ * notice a write to its write pointer, so the ring sits there unread, nothing faults, and the status
++ * register says the pipeline is idle. Say what the GMU's own word for the core's power is, ask for
++ * the core again the way step 17 did, and ring the bell once more. The answer tells the waiter that
++ * there was a reason to hope.
++ */
++static unsigned stuck_reports;          /* how many times the core was found standing still */
++
++/*
++ * A packet's name, for the lines below. Only what this driver sends appears here; the rest are the
++ * ones Mesa is known to wait on, and a wait named by number is as good an answer as a name.
++ */
++static const char *
++ring_packet(uint32_t header)
++{
++	switch ((header >> 16) & 0x7f) {
++	case 0x13:                 return "a wait for the microcode to rest";
++	case 0x3c:                 return "a wait for a memory location to hold a value";
++	case 0x45:                 return "a write decided by a value";
++	case 0x4e:                 return "a skip decided by a value";
++	case CP_NOP:               return "a no-op";
++	case CP_WAIT_FOR_IDLE:     return "a wait for everything to rest";
++	case CP_MEM_WRITE:         return "a write of a value to memory";
++	case CP_REG_TO_MEM:        return "a read of a register out to memory";
++	case CP_BLIT:              return "a blit";
++	case CP_INDIRECT_BUFFER:   return "a jump into another command buffer";
++	case CP_EVENT_WRITE:       return "an event";
++	case CP_ME_INIT:           return "the microcode's start";
++	case CP_SET_MARKER:        return "a marker";
++	case CP_SET_SECURE_MODE:   return "a security state";
++	default:                   return NULL;
++	}
++}
++
++/*
++ * What the ring holds from `from` onwards. The ring is the one command stream both sides agree on:
++ * the driver's words, in the driver's memory, at a cursor the core itself set.
++ */
++static void
++ring_look(uint32_t from, uint32_t how_many, const char *what)
++{
++	char line[400];
++	int used;
++
++	used = snprintf(line, sizeof(line), "adreno: gpu: stuck %u:   %s:", stuck_reports, what);
++	if (used < 0 || (size_t) used >= sizeof(line)) {
++		return;
++	}
++	for (uint32_t i = 0; i < how_many && (size_t) used < sizeof(line) - 32; i++) {
++		uint32_t word = ((const uint32_t *) core_ring.memory)[(from + i) % RING_WORDS];
++		const char *name = ((word >> 28) == 7) ? ring_packet(word) : NULL;
++		int added;
++
++		if (name != NULL) {
++			added = snprintf(line + used, sizeof(line) - (size_t) used, " >%#x %s of %u",
++			    word, name, word & 0x3f);
++		} else {
++			added = snprintf(line + used, sizeof(line) - (size_t) used, " %#x", word);
++		}
++		if (added < 0 || (size_t) added >= sizeof(line) - (size_t) used) {
++			break;
++		}
++		used += added;
++	}
++	printf("%s\n", line);
++}
++
++void hakios_gpu_stuck(uint64_t address, uint32_t left, uint64_t second, uint32_t second_left, uint32_t fence,
++    uint32_t done, uint32_t roq_ib1, uint32_t roq_ib2, uint32_t ib1_dwords, uint32_t status3,
++    uint64_t first_phys, uint64_t second_phys, uint32_t ib2_dwords, const uint32_t **memory,
++    uint32_t *words);
++static const uint32_t *stopped;
++static uint32_t stopped_words;
++
++bool
++hakios_gpu_rescue(uint32_t fence)
++{
++	uint32_t power = rd(gmu.base + GMU_SPTPRAC_PWR_CLK_STATUS), granted = 0;
++	bool asleep = (power & 0xc0) != 0;
++
++	stuck_reports++;
++	printf("adreno: gpu: stuck %u: submission %u is owed an answer, the core has done %u; the GMU's word for the core's "
++	    "power %#x%s, gx_gdscr %#x, status %#x, the ring read up to %u of %u written\n", stuck_reports, fence,
++	    *(volatile uint32_t *)(core_scratch.memory + GPU_FENCE_AT), power,
++	    asleep ? " (without power or clock)" : "", rd(gpucc.base + GPUCC_GX_GDSCR), rd(gpu.base + RBBM_STATUS),
++	    rd(gpu.base + CP_RB_RPTR), ring_at);
++	printf("adreno: gpu: stuck %u:   in the first command buffer at %#x, %u words to go; in the second at %#x, %u to go; "
++	    "the command processor's fault %#x, protection %#x\n", stuck_reports, rd(gpu.base + CP_IB1_BASE),
++	    rd(gpu.base + CP_IB1_REM_SIZE), rd(gpu.base + CP_IB2_BASE), rd(gpu.base + CP_IB2_REM_SIZE),
++	    rd(gpu.base + CP_HW_FAULT), rd(gpu.base + CP_PROTECT_STATUS));
++	/*
++	 * The core is awake, ringed, and not faulting, and says it has the same number of words of
++	 * a command buffer left forever: it is standing inside a packet that waits for something.
++	 * The ring is ours and still in memory, so say how far the core is from the end of what it
++	 * was given; the buffer is somebody else's, so ask the c++ side what its words are.
++	 */
++	printf("adreno: gpu: stuck %u:   the ring has %u words of %u the core has not taken\n", stuck_reports,
++	    (ring_at + RING_WORDS - rd(gpu.base + CP_RB_RPTR)) % RING_WORDS, ring_at);
++	printf("adreno: gpu: stuck %u:   the core's queue holds %u words of the first buffer not yet eaten, %u of the"
++	    " second; the buffers' length registers say %u and %u; RBBM_STATUS %#x / %#x / %#x\n", stuck_reports,
++	    (rd(gpu.base + CP_ROQ_AVAIL_IB1) >> 16) & 0xffff, (rd(gpu.base + CP_ROQ_AVAIL_IB2) >> 16) & 0xffff,
++	    rd(gpu.base + CP_IB1_DWORDS), rd(gpu.base + CP_IB2_DWORDS), rd(gpu.base + RBBM_STATUS1),
++	    rd(gpu.base + RBBM_STATUS2), rd(gpu.base + RBBM_STATUS3));
++	hakios_gpu_stuck((uint64_t)rd(gpu.base + CP_IB1_BASE + 4) << 32 | rd(gpu.base + CP_IB1_BASE),
++	    rd(gpu.base + CP_IB1_REM_SIZE),
++	    (uint64_t)rd(gpu.base + CP_IB2_BASE + 4) << 32 | rd(gpu.base + CP_IB2_BASE),
++	    rd(gpu.base + CP_IB2_REM_SIZE), fence, *(volatile uint32_t *)(core_scratch.memory + GPU_FENCE_AT),
++	    rd(gpu.base + CP_ROQ_AVAIL_IB1), rd(gpu.base + CP_ROQ_AVAIL_IB2), rd(gpu.base + CP_IB1_DWORDS),
++	    rd(gpu.base + RBBM_STATUS3),
++	    hakios_gpu_translate((uint64_t)rd(gpu.base + CP_IB1_BASE + 4) << 32 | rd(gpu.base + CP_IB1_BASE)),
++	    hakios_gpu_translate((uint64_t)rd(gpu.base + CP_IB2_BASE + 4) << 32 | rd(gpu.base + CP_IB2_BASE)),
++	    rd(gpu.base + CP_IB2_DWORDS),
++	    &stopped, &stopped_words);
++	if (stopped != NULL) {
++		printf("adreno: gpu: stuck %u:   its own words: %#x %#x %#x %#x %#x %#x\n", stuck_reports,
++		    stopped[0], stopped[1], stopped[2], stopped[3], stopped[4], stopped[5]);
++	}
++	/*
++	 * What the buffer holds is somebody else's memory reached through an address in the GPU's
++	 * space, and it came out as constants: the lookup cannot be trusted. The ring is different --
++	 * this driver wrote every word of it and kept the copy -- so read the ring at the core's own
++	 * cursor, and read the end where the driver's pen last lifted. A type-7 header names itself.
++	 */
++	ring_look(rd(gpu.base + CP_RB_RPTR), 12, "what the core is standing on");
++	ring_look((ring_at + RING_WORDS - 12) % RING_WORDS, 12, "what the driver asked for last");
++	if (asleep) {
++		wr(gmu.base + GMU_HOST2GMU_INTR_SET, GMU_CORE_REQUEST);
++		for (int i = 0; i < 5000 && !(granted & GMU_CORE_GRANTED); i++) {
++			sleep_us(100);
++			granted = rd(gmu.base + GMU_GMU2HOST_INTR_INFO);
++		}
++		wr(gmu.base + GMU_GMU2HOST_INTR_CLR, GMU_CORE_GRANTED);
++		printf("adreno: gpu: stuck %u: the core was without power: asked the GMU again, intr info %#x, the word for the "
++		    "core's power now %#x\n", stuck_reports, granted, rd(gmu.base + GMU_SPTPRAC_PWR_CLK_STATUS));
++	}
++	wr(gpu.base + CP_RB_WPTR, ring_at);       /* ring again: a position it was already given does no harm */
++	return asleep;
++}
++
+ /* ---- all of it together ---------------------------------------------------------------------------- */
+ 
+ static bool(*const steps[])(void) = {
+@@ -3822,6 +4056,7 @@ hakios_adreno_init(void)
+ 			PE_parse_boot_argn("gpu_log", &gpu_log, sizeof(gpu_log));
+ 			gpu_kept = true;
+ 			quiet = true;
++			printf("adreno: Mesa profile A660: chip 0x06060001, GPU 660, GMEM 1536 KiB, highest bank bit 16\n");
+ 			printf("adreno: THE GPU STAYS ON for the system to draw with: the service HakiosGPU\n");
+ 			HakiosGPUStart();
+ 			return;
+diff --git a/drivers/gpu/hakios.gpu.cpp b/drivers/gpu/hakios.gpu.cpp
+index 633b41917a6cb3bd86bfaef8caf26040a0851d36..4bf89e31e78b730c3f3354583ee9d4ab9bd3f1b1 100644
+--- a/drivers/gpu/hakios.gpu.cpp
++++ b/drivers/gpu/hakios.gpu.cpp
+@@ -61,6 +61,7 @@ bool hakios_gpu_done(uint32_t fence);
+ uint32_t hakios_gpu_last(void);
+ void hakios_gpu_worked(uint64_t * microseconds, uint32_t * submissions, uint32_t by[7]);
+ void hakios_gpu_report(const char * why);
++bool hakios_gpu_rescue(uint32_t fence);         /* drivers/gpu/hakios.adreno.c: was the core asleep? wake it and ring again */
+ void hakios_gpu_stop(void);
+ 
+ void HakiosGPUStart(void);
+@@ -178,9 +179,854 @@ struct hakios_show {
+ #define GPU_PATIENCE_MS         5000            /* for a buffer or a submission that somebody waits for without a limit */
+ #define GPU_ASK_AGAIN_US        200             /* while waiting for the core: how long between two looks at how far it is */
+ #define GPU_PUSH_AGAIN_MS       4               /* a surface is pushed out of the cache again for a submission this long after the last */
++#define GPU_RESCUES             3               /* how often a submission that does not come back is woken before it is given up on */
+ 
+ static IOLock * gGPULock;                       /* around everything that is the GPU's (hakios_gpu_...) */
+ static bool gGPUReported;
++
++/*
++ * A wait taken out of a command stream while the stream was still ours to read. The pages a
++ * client submits go back to the allocator, so by the time the core has stopped the words behind
++ * gpuStoppedMemory are not that command stream any more; these few still are.
++ */
++struct gpu_wait {
++	uint32_t at;                     /* the word the packet begins on */
++	uint32_t words;                  /* the packet's own length, the header counted in */
++	uint32_t opcode;                 /* which kind of wait, for the names below */
++	uint32_t packets;                /* how many packets ran before this one */
++	uint32_t detail[6];              /* the header and the five words it was given */
++};
++
++#define GPU_WAITS             8      /* the waits kept for one command buffer */
++#define GPU_WAIT_OPCODES      8      /* the kinds that can stop a core on their own */
++
++static const uint8_t gpu_wait_kinds[GPU_WAIT_OPCODES] = {
++	0x13,                            /* a wait for the shader microcode to rest */
++	0x26,                            /* a wait for everything to rest */
++	0x3c,                            /* a wait for a register to hold a value */
++	0x3d,                            /* a write of a value read from memory */
++	0x40,                            /* a copy from memory to memory */
++	0x45,                            /* a write decided by a value */
++	0x46,                            /* an event, which the core waits on when asked */
++	0x4d,                            /* a write decided by a value, the second kind */
++};
++
++static int
++gpu_wait_kind(uint32_t opcode)
++{
++	for (uint32_t i = 0; i < GPU_WAIT_OPCODES; i++) {
++		if (gpu_wait_kinds[i] == opcode) {
++			return (int) i;
++		}
++	}
++	return -1;
++}
++
++/* Walk the stream the way the core will: a packet's length is in its own header, so the only
++ * way to know where the next one begins is to start at the front and count. Keep the waits.
++ */
++/* How many words a packet is, its header counted in, from its own header: the count in a type 4
++ * or 7 header is seven or fourteen bits, and the bit after it is that count's odd parity, not
++ * part of it. A walk that takes the parity for a count jumps 128 words at a time and loses the
++ * stream; one that drops the high bits of a long packet loses it the other way.
++ */
++static uint32_t
++gpu_packet_words(uint32_t word)
++{
++	switch (word >> 28) {
++	case 4:                          /* a write to a register: bits 6..0, and bit 7 is the parity */
++		return (word & 0x7f) + 1;
++	case 7:                          /* a named operation: bits 13..0, and bit 15 is the parity */
++		return (word & 0x3fff) + 1;
++	case 0:                          /* the older kinds, with a count of their own: not sent here */
++		return ((word >> 16) & 0x3fff) + 1;
++	default:                         /* type 1, 2, 3 and the rest: one word, or nothing known */
++		return 1;
++	}
++}
++
++/* Walk the stream the way the core will: a packet's length is in its own header, so the only way
++ * to know where the next one begins is to start at the front and count. Keep the waits, and say
++ * whether the walk landed exactly on the end: one that does not has lost its place somewhere, and
++ * then none of the word numbers below can be believed.
++ */
++static uint32_t
++gpu_wait_census(const uint32_t *stream, uint32_t total, struct gpu_wait *into, bool *fits)
++{
++	uint32_t where = 0, begun = 0, found = 0;
++
++	*fits = false;
++	if (stream == NULL || total == 0) {
++		*fits = true;
++		return 0;
++	}
++	while (where < total) {
++		uint32_t word = stream[where];
++		uint32_t count = gpu_packet_words(word);
++
++		if (count > total - where) {
++			return found;                /* the stream ends inside a packet: the walk lost it */
++		}
++		if ((word >> 28) == 7 && gpu_wait_kind((word >> 16) & 0x7f) >= 0) {
++			found++;
++			if (found <= GPU_WAITS) {
++				uint32_t take = count > 6 ? 6 : count;
++
++				into[found - 1].at = where;
++				into[found - 1].words = count;
++				into[found - 1].opcode = (word >> 16) & 0x7f;
++				into[found - 1].packets = begun;
++				for (uint32_t w = 0; w < 6; w++) {
++					into[found - 1].detail[w] = w < take ? stream[where + w] : 0;
++				}
++			}
++		}
++		begun++;
++		where += count;
++	}
++	*fits = true;
++	return found;
++}
++
++/*
++ * What the core was last given, in the order it was given it, with the memory each address was
++ * made from. Only this side has that memory, and only for the last submissions: a core that
++ * stops is standing on the last one, which is the only one worth keeping.
++ */
++#define GPU_STOPPED             512
++static uint64_t gpuStoppedAddress[GPU_STOPPED];
++static const uint32_t *gpuStoppedMemory[GPU_STOPPED];
++static uint32_t gpuStoppedWords[GPU_STOPPED], gpuStoppedCount, gpuStoppedNext;
++static uint32_t gpuStoppedFence[GPU_STOPPED];
++static bool gpuStoppedFits[GPU_STOPPED];
++static struct gpu_wait gpuStoppedWaits[GPU_STOPPED][GPU_WAITS];
++static uint32_t gpuStoppedWaitCount[GPU_STOPPED];
++
++/*
++ * The words themselves, kept: a client's pages go back to the allocator, and by the time the core has
++ * stopped the stream it is standing in may have been given away and written over, which is what the
++ * zeros in the old dumps were. These are taken while the submission is still being made, word for word,
++ * for as many command buffers as can be waiting on the core at once.
++ */
++#define GPU_COPY_SLOTS          128
++#define GPU_COPY_WORDS          4096
++static uint32_t gpuCopyRing[GPU_COPY_SLOTS][GPU_COPY_WORDS];
++static uint32_t gpuCopyWords[GPU_COPY_SLOTS], gpuCopyTotal[GPU_COPY_SLOTS];
++static uint32_t gpuCopyFence[GPU_COPY_SLOTS];
++static uint64_t gpuCopyAddress[GPU_COPY_SLOTS];
++static uint32_t gpuCopyNext;
++
++/*
++ * A command buffer may jump into another one, and the core stops in whichever it is in: the one
++ * jumped into is as much the client's to give as the one that named it, so it is kept the same
++ * way, at the same time, and read the same way at the rescue.
++ */
++#define GPU_NESTED_SLOTS        128
++#define GPU_NESTED_WORDS        2048
++#define GPU_NESTED_PER_CMD      4       /* how many jumps of one command buffer are kept */
++static uint32_t gpuNestedRing[GPU_NESTED_SLOTS][GPU_NESTED_WORDS];
++static uint32_t gpuNestedKept[GPU_NESTED_SLOTS];        /* words copied here (the jump may ask for more than are kept) */
++static uint32_t gpuNestedWords[GPU_NESTED_SLOTS];       /* words the jump said it was jumping into */
++static uint32_t gpuNestedFence[GPU_NESTED_SLOTS];
++static uint64_t gpuNestedAddress[GPU_NESTED_SLOTS];
++static uint32_t gpuNestedNext;
++static uint64_t gpuNestedDumped;                        /* whose second stream has been written out whole */
++
++
++/*
++ * A packet of a command buffer: three bits of type, an opcode, and the words that follow it.
++ * Named only as far as a core that will not move is ever found standing on one; a wait for a
++ * value that never arrives is the whole story of a screen that stopped changing, and this line
++ * says which wait it was.
++ */
++static const struct {
++	uint32_t opcode;
++	const char *name;
++} gpu_packets[] = {
++	{ 0x00, "a no-op" },
++	{ 0x10, "a no-op" },
++	{ 0x13, "a wait for the shader microcode to rest" },
++	{ 0x26, "a wait for everything to rest" },
++	{ 0x2d, "a write of a value to memory" },
++	{ 0x33, "a jump into another command buffer" },
++	{ 0x34, "a copy from memory to memory" },
++	{ 0x3c, "a wait for a register to hold a value" },
++	{ 0x3d, "a write of a value to memory" },
++	{ 0x3e, "a read of a register out to memory" },
++	{ 0x3f, "a jump into another command buffer" },
++	{ 0x43, "a setting of the state the core draws with" },
++	{ 0x45, "a write decided by a value" },
++	{ 0x46, "an event" },
++	{ 0x47, "an event after a wait" },
++	{ 0x4e, "a skip" },
++	{ 0x51, "the microcode's thread control" },
++	{ 0x53, "a mode of the core" },
++	{ 0x64, "an invalidate of the bus" },
++	{ 0x65, "a marker" },
++	{ 0x66, "a secure mode" },
++	{ 0x7d, "a performance counter" },
++};
++
++static const char *
++gpu_packet(uint32_t opcode)
++{
++	for (unsigned i = 0; i < sizeof(gpu_packets) / sizeof(gpu_packets[0]); i++) {
++		if (gpu_packets[i].opcode == opcode) {
++			return gpu_packets[i].name;
++		}
++	}
++	return NULL;
++}
++
++
++/*
++ * The rescue's question, from the other file: the address the core stopped in and the words it
++ * says are left of it. The packet it stands on is the one this many words from the front of the
++ * buffer, so the few before it and the few after are said with their names: the one before a
++ * wait is often what the wait was set against.
++ */
++/* A packet said the way the lines below say it: its name, and for a write to a register the
++ * register it writes.
++ */
++static const char *
++gpu_packet_about(uint32_t word, char *about, size_t about_size)
++{
++	const char *name = NULL;
++
++	about[0] = '\0';
++	if ((word >> 28) == 7) {
++		name = gpu_packet((word >> 16) & 0x7f);
++	} else if ((word >> 28) == 4) {
++		name = "a write to a register";
++		snprintf(about, about_size, " at %#x", (word >> 8) & 0x3ffff);
++	} else if ((word >> 28) == 0) {
++		name = "a no-op of the older kind";
++	} else {
++		name = "a packet of another kind";
++		snprintf(about, about_size, " of kind %#x", word >> 28);
++	}
++	return name;
++}
++
++/*
++ * The rescue's question: the address the core stopped in and the words it says are left of it.
++ * The one owed an answer is the submission after the last the core finished, and the words worth
++ * reading are that submission's: a later one given the same address has other words behind them.
++ * Then say which packet the core's word is in (or just past), what came before it, and every wait
++ * of the stream with its distance from that word -- a core that has just come through a wait
++ * leaves its word exactly at the end of the wait's packet.
++ */
++static uint64_t gpuDumpedAddress;                 /* whose stream has been written out whole */
++extern "C" bool hakios_gpu_copy(uint64_t address, uint32_t *destination, uint32_t words);
++
++extern "C" void
++hakios_gpu_stuck(uint64_t address, uint32_t left, uint64_t second, uint32_t second_left, uint32_t fence,
++    uint32_t done, uint32_t roq_ib1, uint32_t roq_ib2, uint32_t ib1_dwords, uint32_t status3,
++    uint64_t first_phys, uint64_t second_phys, uint32_t ib2_dwords, const uint32_t **memory,
++    uint32_t *words)
++{
++	const uint32_t *buffer = NULL;
++	uint32_t total = 0, copied = 0, fetched, at, from, to, kept = 0, roq;
++	const uint32_t *second_buffer = NULL;
++	uint32_t second_total = 0, second_kept = 0, second_fetched = 0, second_at = 0, second_roq;
++	uint32_t slot = GPU_STOPPED, stuck = done + 1;
++	char here[120], line[400];
++	int length;
++	uint32_t *live_copy = NULL;
++
++	*memory = NULL;
++	*words = 0;
++	/* Recovery callers may overlap after dropping gGPULock. Only serialize diagnostics. */
++	static volatile uint32_t dumping;
++	if (!__sync_bool_compare_and_swap(&dumping, 0, 1)) {
++		return;
++	}
++	struct DumpGuard {
++		volatile uint32_t *busy;
++		~DumpGuard() { __sync_lock_release(busy); }
++	} guard = { &dumping };
++	/* Keep the first full dump and any changed execution position; retain input log space. */
++	static uint64_t previous[10];
++	const uint64_t signature[10] = {
++		address, second, done, left, second_left, roq_ib1, roq_ib2,
++		ib1_dwords, ib2_dwords, status3
++	};
++	if (memcmp(previous, signature, sizeof(signature)) == 0) {
++		hakios_tl("gpu: unchanged stall: completed %u, IB1 %#llx/%u, IB2 %#llx/%u; full dump already retained\n",
++		    done, (unsigned long long)address, left, (unsigned long long)second, second_left);
++		return;
++	}
++	if (stuck == 0) {
++		stuck = 1;                              /* the numbers go round: 1 comes after the last */
++	}
++	if (address == 0 || gpuStoppedCount == 0) {
++		return;
++	}
++	/* Which record is this: the one recorded for this submission, if it is still here. */
++	for (uint32_t step = 0; step < gpuStoppedCount && slot == GPU_STOPPED; step++) {
++		uint32_t i = (gpuStoppedNext + gpuStoppedCount - 1 - step) % gpuStoppedCount;
++
++		if (gpuStoppedFence[i] == stuck && gpuStoppedAddress[i] == address) {
++			slot = i;
++		}
++	}
++	for (uint32_t step = 0; step < gpuStoppedCount && slot == GPU_STOPPED; step++) {
++		uint32_t i = (gpuStoppedNext + gpuStoppedCount - 1 - step) % gpuStoppedCount;
++
++		if (gpuStoppedFence[i] == stuck) {
++			slot = i;
++		}
++	}
++	for (uint32_t step = 0; step < gpuStoppedCount && slot == GPU_STOPPED; step++) {
++		uint32_t i = (gpuStoppedNext + gpuStoppedCount - 1 - step) % gpuStoppedCount;
++
++		if (gpuStoppedAddress[i] == address) {
++			slot = i;
++		}
++	}
++	/*
++	 * The words as they were given, if they were copied while they were still the client's: the
++	 * record has a pointer, and the page it points at may have been given to somebody else since.
++	 */
++	for (uint32_t step = 0; step < GPU_COPY_SLOTS; step++) {
++		uint32_t i = (gpuCopyNext + GPU_COPY_SLOTS - 1 - step) % GPU_COPY_SLOTS;
++
++		if (gpuCopyAddress[i] == address && gpuCopyWords[i] != 0 &&
++		    (slot == GPU_STOPPED || gpuCopyFence[i] == gpuStoppedFence[slot])) {
++			buffer = gpuCopyRing[i];
++			copied = gpuCopyWords[i];
++			if (gpuCopyTotal[i] > total) {
++				total = gpuCopyTotal[i];
++			}
++			break;
++		}
++	}
++	if (fence != stuck) {
++		hakios_tl("gpu:   this side is waiting for submission %u, and the one the core stopped in is %u: %u more"
++		    " are queued behind it\n", fence, stuck, fence > stuck ? fence - stuck : 0);
++	}
++	if (buffer == NULL && slot != GPU_STOPPED && gpuStoppedMemory[slot] != NULL) {
++		buffer = gpuStoppedMemory[slot];         /* the pointer taken then, of a page maybe given away since */
++		total = gpuStoppedWords[slot];
++		copied = total;
++	}
++	if (buffer == NULL) {
++		hakios_tl("gpu: stopped at %#llx with %u words left, of a buffer this side has no sight of\n",
++		    (unsigned long long)address, left);
++		return;
++	}
++	if (copied > GPU_COPY_WORDS) {
++		copied = GPU_COPY_WORDS;
++	}
++	if (copied == 0) {
++		copied = total;
++	}
++	memcpy(previous, signature, sizeof(signature));
++	/* Compare live command memory against its submit-time copy, in bounded chunks. */
++	if (copied != 0) {
++		uint32_t sample[64], differences = 0, first_difference = UINT32_MAX, checked = 0;
++		for (uint32_t offset = 0; offset < copied;) {
++			uint32_t take = copied - offset < 64 ? copied - offset : 64;
++			if (!hakios_gpu_copy(address + (uint64_t)offset * 4, sample, take)) {
++				break;
++			}
++			for (uint32_t i = 0; i < take; i++) {
++				if (sample[i] != buffer[offset + i]) {
++					if (first_difference == UINT32_MAX) first_difference = offset + i;
++					differences++;
++				}
++			}
++			checked += take;
++			offset += take;
++		}
++		hakios_tl("gpu: IB1 submit/live comparison: %u/%u words read, %u changed, first changed word %u\n",
++		    checked, copied, differences, first_difference);
++	}
++	/*
++	 * Where it really is. CP_IB1_REM_SIZE counts the words taken out of memory, and the command
++	 * processor's queue may still hold words it has taken and not yet eaten, so the word it is on is
++	 * the fetched ones, less the queue, less the one being eaten now.
++	 */
++	fetched = total > left ? total - left : 0;
++	if (fetched > total) {
++		fetched = total;
++	}
++	roq = (roq_ib1 >> 16) & 0xffff;
++	at = fetched;
++	if (roq > 1) {
++		at = fetched > roq - 1 ? fetched - (roq - 1) : 0;
++	}
++	if (at > copied) {
++		at = copied;
++	}
++	hakios_tl("gpu: the one owed is submission %u (the core has done %u): the buffer %#llx has %u words, the core"
++	    " %u in, recorded for submission %u\n", stuck, done, (unsigned long long)address, total, fetched,
++	    slot != GPU_STOPPED ? gpuStoppedFence[slot] : 0);
++		hakios_tl("gpu:   it has taken %u words; IB1 has %u left and IB2 has %u left\n",
++		    fetched, left, roq_ib2 & 0xffff);
++		hakios_tl("gpu:   the core queue holds %u IB1 words and %u IB2 words; standing at word %u\n",
++		    roq, (roq_ib2 >> 16) & 0xffff, at);
++		hakios_tl("gpu:   IB1 length %u; RBBM_STATUS3 %#x%s; kept %u words\n",
++		    ib1_dwords, status3, (status3 & (1u << 24)) ? " (SMMU fault stalled)" : "", copied);
++	if (slot != GPU_STOPPED && gpuStoppedFence[slot] != stuck) {
++		hakios_tl("gpu:   that record is not of it: a later submission was given the same address, so read this as"
++		    " words, not as the submission's\n");
++	}
++	if (slot != GPU_STOPPED) {
++		hakios_tl("gpu:   the recorded walk of that stream %s\n",
++		    gpuStoppedFits[slot] ? "landed exactly on its end" :
++		    "lost its place before its end, so its word numbers are suspect");
++	}
++	/* The live GPU mapping is physical memory, not a CPU pointer; use the retained submission snapshot. */
++
++	/* The waits that can stop a core, as the census found them. */
++	if (slot != GPU_STOPPED && gpuStoppedWaitCount[slot] != 0) {
++		const struct gpu_wait *on = NULL;
++		uint32_t past = GPU_WAITS;
++
++		kept = gpuStoppedWaitCount[slot];
++		if (kept > GPU_WAITS) {
++			kept = GPU_WAITS;
++		}
++		for (uint32_t i = 0; i < kept; i++) {
++			const struct gpu_wait *one = &gpuStoppedWaits[slot][i];
++
++			if (one->at <= at && at < one->at + one->words) {
++				on = one;
++			} else if (at == one->at + one->words) {
++				past = i;
++			}
++		}
++		hakios_tl("gpu: the stream it stopped in holds %u waits of the kinds that stop a core, %u kept\n", kept, kept);
++		if (on != NULL) {
++			hakios_tl("gpu:   it stands in wait %u: at word %u of %u, packet %u: %s, the words %#x %#x %#x %#x %#x"
++			    " %#x\n", (uint32_t)(on - &gpuStoppedWaits[slot][0]), on->at, total, on->packets,
++			    gpu_packet(on->opcode) != NULL ? gpu_packet(on->opcode) : "a wait this side has no name for",
++			    on->detail[0], on->detail[1], on->detail[2], on->detail[3], on->detail[4], on->detail[5]);
++		} else if (past < kept) {
++			const struct gpu_wait *one = &gpuStoppedWaits[slot][past];
++
++			hakios_tl("gpu:   it is JUST PAST wait %u (words %u..%u): that was the last thing it was given before it"
++			    " stopped, and it has not come back\n", past, one->at, one->at + one->words);
++		} else {
++			hakios_tl("gpu:   it stands in no wait: none of them covers word %u\n", at);
++		}
++		for (uint32_t i = 0; i < kept; i++) {
++			const struct gpu_wait *one = &gpuStoppedWaits[slot][i];
++			const char *what = gpu_packet(one->opcode);
++
++			hakios_tl("gpu:   wait %u: at word %u of %u, packet %u: %s, the words %#x %#x %#x %#x %#x %#x\n", i,
++			    one->at, total, one->packets, what != NULL ? what : "a wait this side has no name for",
++			    one->detail[0], one->detail[1], one->detail[2], one->detail[3], one->detail[4], one->detail[5]);
++		}
++	}
++
++	/* The words around it, and then the whole of it once. */
++	from = at > 6 ? at - 6 : 0;
++	to = copied < at + 10 ? copied : at + 10;
++	length = 0;
++	line[0] = 0;
++	for (uint32_t w = from; w < to && length < (int) sizeof(line) - 16; w++) {
++		length += snprintf(line + length, sizeof(line) - (size_t) length, " %#x", buffer[w]);
++	}
++	hakios_tl("gpu: stopped in the last but %u words of a buffer of %u: its words,%s\n",
++	    total > at ? total - at : 0, total, line);
++	{
++		uint32_t where = 0, packets = 0, before[4], before_words[4], held = 0;
++
++		while (where < copied) {                  /* walk the packets, as the census does */
++			uint32_t count = gpu_packet_words(buffer[where]);
++
++			if (count == 0 || count > copied - where) {
++				break;
++			}
++			if (where + count > at) {
++				break;
++			}
++			before[held % 4] = where;
++			before_words[held % 4] = count;
++			held++;
++			packets++;
++			where += count;
++		}
++		if (where == at && where < copied) {
++			hakios_tl("gpu: the walk puts a packet beginning exactly at word %u: %s of %u words, packet %u\n", at,
++			    gpu_packet_about(buffer[where], here, sizeof(here)), gpu_packet_words(buffer[where]), packets);
++		} else if (where < copied) {
++			uint32_t count = gpu_packet_words(buffer[where]);
++
++			hakios_tl("gpu: its word %u is INSIDE the packet that begins at word %u: %s of %u words, %u words in\n",
++			    at, where, gpu_packet_about(buffer[where], here, sizeof(here)), count, at - where);
++		} else {
++			hakios_tl("gpu: the walk of the packets does not reach word %u: it stops after %u of %u words\n", at,
++			    where, copied);
++		}
++		if (held != 0) {
++			length = 0;
++			line[0] = 0;
++			for (uint32_t i = 0; i < held && i < 4; i++) {
++				uint32_t j = (held - 1 - i) % 4;
++
++				length += snprintf(line + length, sizeof(line) - (size_t) length, "%s word %u: %s of %u",
++				    i != 0 ? ";" : "", before[j], gpu_packet_about(buffer[before[j]], here, sizeof(here)),
++				    before_words[j]);
++			}
++			hakios_tl("gpu:   the packets before it: %s\n", line);
++		}
++	}
++	from = at > 32 ? at - 32 : 0;
++	to = copied < at + 32 ? copied : at + 32;
++	for (uint32_t w = from; w < to; w += 8) {
++		length = snprintf(line, sizeof(line), "gpu:  %s%4u:", w == at ? ">" : " ", w);
++		for (uint32_t k = w; k < w + 8 && k < to && length < (int) sizeof(line) - 20; k++) {
++			length += snprintf(line + length, sizeof(line) - (size_t) length, " %08x", buffer[k]);
++		}
++		hakios_tl("%s\n", line);
++	}
++	static uint32_t dumped_fence;
++	if (gpuDumpedAddress != address || dumped_fence != stuck) {
++		dumped_fence = stuck;
++		gpuDumpedAddress = address;
++		hakios_tl("gpu: the whole of it as it was given, %u words:\n", copied);
++		for (uint32_t w = 0; w < copied; w += 8) {
++			length = snprintf(line, sizeof(line), "gpu:  %4u:", w);
++			for (uint32_t k = w; k < w + 8 && k < copied && length < (int) sizeof(line) - 20; k++) {
++				length += snprintf(line + length, sizeof(line) - (size_t) length, " %08x", buffer[k]);
++			}
++			hakios_tl("%s\n", line);
++		}
++	}
++	/*
++	 * The second buffer: the one the first jumped into. The first stops at the end of a jump while
++	 * the second runs, so a core standing in the first just past a jump is standing in the second.
++	 */
++	if (second != 0 && ib2_dwords != 0 && ib2_dwords <= 0x40000) {
++		live_copy = (uint32_t *) IOMallocData((size_t) ib2_dwords * sizeof(uint32_t));
++		if (live_copy != NULL && !hakios_gpu_copy(second, live_copy, ib2_dwords)) {
++			IOFreeData(live_copy, (size_t) ib2_dwords * sizeof(uint32_t));
++			live_copy = NULL;
++		}
++	}
++	if (live_copy != NULL) {
++		const uint32_t *live = live_copy;
++		uint32_t live_total = ib2_dwords, live_fetched, live_at, live_roq;
++		uint32_t where = 0, packets = 0, before[4], before_words[4], held = 0;
++
++		live_roq = (roq_ib2 >> 16) & 0xffff;
++		live_fetched = live_total > second_left ? live_total - second_left : 0;
++		live_at = live_fetched;
++		if (live_roq > 1 && live_fetched > live_roq - 1) {
++			live_at = live_fetched - (live_roq - 1);
++		}
++		if (live_at > live_total) {
++			live_at = live_total;
++		}
++		{
++			uint32_t packet_at = 0;
++
++			while (packet_at < live_total) {
++				uint32_t packet_words = gpu_packet_words(live[packet_at]);
++
++				if (packet_words == 0 || packet_words > live_total - packet_at) {
++					break;
++				}
++				if (packet_at <= live_at && live_at < packet_at + packet_words) {
++					break;
++				}
++				packet_at += packet_words;
++			}
++			if (packet_at < live_total && gpu_packet_words(live[packet_at]) == 8 &&
++			    ((live[packet_at] >> 16) & 0x7f) == 0x38) {
++				uint32_t initiator = live[packet_at + 1], instances = live[packet_at + 2];
++				uint32_t indices = live[packet_at + 3], first = live[packet_at + 4];
++				uint32_t index_bytes = 1u << ((initiator >> 10) & 3);
++				uint64_t index_base = (uint64_t)live[packet_at + 5] | ((uint64_t)live[packet_at + 6] << 32);
++				uint32_t samples[6] = {0}, sample_words = 0;
++				uint64_t byte_offset = (uint64_t)first * index_bytes;
++
++				if (((initiator >> 10) & 3) <= 2 && index_base <= UINT64_MAX - byte_offset) {
++					uint64_t sample_address = index_base + (byte_offset & ~3ULL);
++					uint64_t sample_bytes = (byte_offset & 3) + (uint64_t)indices * index_bytes;
++
++					sample_words = (uint32_t)((sample_bytes + 3) / 4);
++					if (sample_words > 6) {
++						sample_words = 6;
++					}
++					if (sample_words != 0 && !hakios_gpu_copy(sample_address, samples, sample_words)) {
++						sample_words = 0;
++					}
++				}
++				hakios_tl("gpu: CP_DRAW_INDX_OFFSET at IB2 word %u: initiator %#x, %u instances, %u indices, first %u,"
++				    " index base %#llx, max indices %#x, index bytes %u, sample address %#llx, sample words %u:",
++				    packet_at, initiator, instances, indices, first, (unsigned long long)index_base, live[packet_at + 7],
++				    index_bytes, (unsigned long long)(index_base + (byte_offset & ~3ULL)), sample_words);
++				for (uint32_t i = 0; i < sample_words; i++) {
++					hakios_tl(" %#x", samples[i]);
++				}
++				hakios_tl("\n");
++			}
++			for (uint32_t p = 0; p < packet_at;) {
++				uint32_t packet_words = gpu_packet_words(live[p]);
++
++				if (packet_words == 0 || packet_words > packet_at - p) {
++					break;
++				}
++				if ((live[p] >> 28) == 7 && ((live[p] >> 16) & 0x7f) == 0x43 &&
++				    (packet_words - 1) % 3 == 0) {
++					for (uint32_t d = p + 1; d + 2 < p + packet_words; d += 3) {
++						uint32_t state_words = live[d] & 0xffff, kept = state_words < 8 ? state_words : 8;
++						uint64_t state_address = (uint64_t)live[d + 1] | ((uint64_t)live[d + 2] << 32);
++						uint32_t state[128] = {0};
++						bool copied_state = state_words != 0 && state_words <= 128 && state_address != 0 &&
++						    hakios_gpu_copy(state_address, state, state_words);
++
++						if (state_words != 0) {
++							hakios_tl("gpu: draw-state group %#x: %u words at %#llx, first %u %s:",
++							    live[d] >> 24, state_words, (unsigned long long)state_address, kept,
++							    copied_state ? "read" : "unreadable");
++							if (copied_state) {
++								for (uint32_t w = 0; w < kept; w++) {
++									hakios_tl(" %#x", state[w]);
++								}
++							}
++							hakios_tl("\n");
++						if (copied_state) {
++							for (uint32_t w = 0; w < state_words; w += 8) {
++								hakios_tl("gpu: state %#x +%u:", live[d] >> 24, w);
++								for (uint32_t k = w; k < state_words && k < w + 8; k++) {
++									hakios_tl(" %08x", state[k]);
++								}
++								hakios_tl("\n");
++							}
++							for (uint32_t q = 0; q + 2 < state_words;) {
++									uint32_t header = state[q], packet = gpu_packet_words(header);
++									uint32_t reg = (header >> 8) & 0xffff;
++									uint32_t count = packet - 1;
++
++									if ((header >> 28) == 4 && count <= state_words - q - 1 && count >= 2) {
++										for (uint32_t offset = 0; offset + 2 < count; offset++) {
++											uint32_t object_reg = reg + offset;
++
++											if (object_reg != 0xa81c && object_reg != 0xa983) {
++												continue;
++											}
++											uint64_t shader = (uint64_t)state[q + 1 + offset] |
++											    ((uint64_t)state[q + 2 + offset] << 32);
++											uint32_t code[64] = {0};
++											bool readable = shader != 0 && hakios_gpu_copy(shader, code, 64);
++
++											hakios_tl("gpu: shader object register %#x at %#llx: first 64 dwords %s:", object_reg,
++											    (unsigned long long)shader, readable ? "read" : "unreadable");
++											if (readable) {
++												for (uint32_t w = 0; w < 64; w++) {
++													hakios_tl(" %#x", code[w]);
++												}
++											}
++											hakios_tl("\n");
++										}
++									}
++									if (packet == 0 || packet > state_words - q) {
++										break;
++										}
++									q += packet;
++								}
++							}
++						}
++					}
++				}
++				p += packet_words;
++			}
++		}
++		hakios_tl("gpu: the second buffer %#llx is in the core's memory at %#llx, %u words: the core has taken %u,"
++		    " its queue holds %u more, so if it is in the second buffer it is standing at word %u\n",
++		    (unsigned long long) second, (unsigned long long) second_phys, live_total, live_fetched, live_roq,
++		    live_at);
++		while (where < live_total) {
++			uint32_t count = gpu_packet_words(live[where]);
++
++			if (count == 0 || count > live_total - where || where + count > live_at) {
++				break;
++			}
++			before[held % 4] = where;
++			before_words[held % 4] = count;
++			held++;
++			packets++;
++			where += count;
++		}
++		if (where == live_at && where < live_total) {
++			hakios_tl("gpu:   the walk of the second buffer puts a packet beginning exactly at word %u: %s of %u"
++			    " words, packet %u\n", live_at, gpu_packet_about(live[where], here, sizeof(here)),
++			    gpu_packet_words(live[where]), packets);
++		} else if (where < live_total && where < live_at) {
++			hakios_tl("gpu:   the second buffer's word %u is INSIDE the packet that begins at word %u: %s of %u"
++			    " words, %u words in\n", live_at, where, gpu_packet_about(live[where], here, sizeof(here)),
++			    gpu_packet_words(live[where]), live_at - where);
++		} else {
++			hakios_tl("gpu:   the walk of the second buffer does not reach word %u: it stops after %u of %u"
++			    " words\n", live_at, where, live_total);
++		}
++		if (held != 0) {
++			length = 0;
++			line[0] = 0;
++			for (uint32_t i = 0; i < held && i < 4; i++) {
++				uint32_t j = (held - 1 - i) % 4;
++
++				length += snprintf(line + length, sizeof(line) - (size_t) length, "%s word %u: %s of %u",
++				    i != 0 ? ";" : "", before[j], gpu_packet_about(live[before[j]], here, sizeof(here)),
++				    before_words[j]);
++			}
++			hakios_tl("gpu:     the packets of the second buffer before it: %s\n", line);
++		}
++		from = live_at > 32 ? live_at - 32 : 0;
++		to = live_total < live_at + 32 ? live_total : live_at + 32;
++		for (uint32_t w = from; w < to; w += 8) {
++			length = snprintf(line, sizeof(line), "gpu:   %s%4u:", w == live_at ? ">" : " ", w);
++			for (uint32_t k = w; k < w + 8 && k < to && length < (int) sizeof(line) - 20; k++) {
++				length += snprintf(line + length, sizeof(line) - (size_t) length, " %08x", live[k]);
++			}
++			hakios_tl("%s\n", line);
++		}
++		static uint32_t nested_dumped_fence;
++		if (gpuNestedDumped != second || nested_dumped_fence != stuck) {
++			nested_dumped_fence = stuck;
++			gpuNestedDumped = second;
++			hakios_tl("gpu: the whole of the second buffer as it was given, %u words:\n", live_total);
++			for (uint32_t w = 0; w < live_total; w += 8) {
++				length = snprintf(line, sizeof(line), "gpu:  %4u:", w);
++				for (uint32_t k = w; k < w + 8 && k < live_total && length < (int) sizeof(line) - 20; k++) {
++					length += snprintf(line + length, sizeof(line) - (size_t) length, " %08x", live[k]);
++				}
++				hakios_tl("%s\n", line);
++			}
++		}
++	} else if (second != 0) {
++		uint32_t found = GPU_NESTED_SLOTS;
++
++		for (uint32_t pass = 0; pass < 2 && found == GPU_NESTED_SLOTS; pass++) {
++			for (uint32_t step = 0; step < GPU_NESTED_SLOTS; step++) {
++				uint32_t i = (gpuNestedNext + GPU_NESTED_SLOTS - 1 - step) % GPU_NESTED_SLOTS;
++
++				if (gpuNestedAddress[i] != second || gpuNestedKept[i] == 0) {
++					continue;
++				}
++				if (pass == 0 && gpuNestedFence[i] != stuck) {
++					continue;
++				}
++				found = i;
++				break;
++			}
++		}
++		second_roq = (roq_ib2 >> 16) & 0xffff;
++		if (found == GPU_NESTED_SLOTS) {
++			hakios_tl("gpu: the second buffer %#llx is one this side did not keep: if the core is standing in it,"
++			    " its words are not here\n", (unsigned long long) second);
++		} else {
++			second_buffer = gpuNestedRing[found];
++			second_kept = gpuNestedKept[found];
++			second_total = gpuNestedWords[found];
++			second_fetched = second_total > second_left ? second_total - second_left : 0;
++			second_at = second_fetched;
++			if (second_roq > 1 && second_fetched > second_roq - 1) {
++				second_at = second_fetched - (second_roq - 1);
++			}
++			if (second_at > second_kept) {
++				second_at = second_kept;
++			}
++			hakios_tl("gpu: the core had also been given the second buffer %#llx, %u words of it, %u kept here:"
++			    " the jump into it was recorded for submission %u\n", (unsigned long long) second, second_total,
++			    second_kept, gpuNestedFence[found]);
++			hakios_tl("gpu:   it has taken %u of those words out of memory (the command processor says %u left),"
++			    " and its queue holds %u more, so if the core is in the second buffer it is standing at word %u\n",
++			    second_fetched, second_left, second_roq, second_at);
++			{
++				uint32_t where = 0, packets = 0, before[4], before_words[4], held = 0;
++
++				while (where < second_kept) {
++					uint32_t count = gpu_packet_words(second_buffer[where]);
++
++					if (count == 0 || count > second_kept - where || where + count > second_at) {
++						break;
++					}
++					before[held % 4] = where;
++					before_words[held % 4] = count;
++					held++;
++					packets++;
++					where += count;
++				}
++				if (where == second_at && where < second_kept) {
++					hakios_tl("gpu:   the walk of the second buffer puts a packet beginning exactly at word %u:"
++					    " %s of %u words, packet %u\n", second_at,
++					    gpu_packet_about(second_buffer[where], here, sizeof(here)),
++					    gpu_packet_words(second_buffer[where]), packets);
++				} else if (where < second_kept) {
++					hakios_tl("gpu:   the second buffer's word %u is INSIDE the packet that begins at word %u:"
++					    " %s of %u words, %u words in\n", second_at, where,
++					    gpu_packet_about(second_buffer[where], here, sizeof(here)),
++					    gpu_packet_words(second_buffer[where]), second_at - where);
++				} else {
++					hakios_tl("gpu:   the walk of the second buffer does not reach word %u: it stops after %u"
++					    " of %u words\n", second_at, where, second_kept);
++				}
++				if (held != 0) {
++					length = 0;
++					line[0] = 0;
++					for (uint32_t i = 0; i < held && i < 4; i++) {
++						uint32_t j = (held - 1 - i) % 4;
++
++						length += snprintf(line + length, sizeof(line) - (size_t) length,
++						    "%s word %u: %s of %u", i != 0 ? ";" : "", before[j],
++						    gpu_packet_about(second_buffer[before[j]], here, sizeof(here)),
++						    before_words[j]);
++					}
++					hakios_tl("gpu:     the packets of the second buffer before it: %s\n", line);
++				}
++			}
++			from = second_at > 32 ? second_at - 32 : 0;
++			to = second_kept < second_at + 32 ? second_kept : second_at + 32;
++			for (uint32_t w = from; w < to; w += 8) {
++				length = snprintf(line, sizeof(line), "gpu:   %s%4u:", w == second_at ? ">" : " ", w);
++				for (uint32_t k = w; k < w + 8 && k < to && length < (int) sizeof(line) - 20; k++) {
++					length += snprintf(line + length, sizeof(line) - (size_t) length, " %08x",
++					    second_buffer[k]);
++				}
++				hakios_tl("%s\n", line);
++			}
++			if (gpuNestedDumped != second) {
++				gpuNestedDumped = second;
++				hakios_tl("gpu: the whole of the second buffer as it was given, %u words:\n", second_kept);
++				for (uint32_t w = 0; w < second_kept; w += 8) {
++					length = snprintf(line, sizeof(line), "gpu:  %4u:", w);
++					for (uint32_t k = w; k < w + 8 && k < second_kept && length < (int) sizeof(line) - 20;
++					    k++) {
++						length += snprintf(line + length, sizeof(line) - (size_t) length, " %08x",
++						    second_buffer[k]);
++					}
++					hakios_tl("%s\n", line);
++				}
++			}
++		}
++	}
++	if (live_copy != NULL) {
++		IOFreeData(live_copy, (size_t) ib2_dwords * sizeof(uint32_t));
++	}
++	if (at + 6 <= copied) {
++		*memory = buffer + at;
++		*words = total > at ? total - at : 0;
++	}
++}
++
++/* Report slow calls only when gpu_slow=US is set. Times share the userland Mach clock. */
++static TUNABLE(uint32_t, gGPUSlowUS, "gpu_slow", 0);
++
++static uint64_t
++gpu_time_us(uint64_t ticks)
++{
++	uint64_t ns;
++
++	absolutetime_to_nanoseconds(ticks, &ns);
++	return ns / NSEC_PER_USEC;
++}
++
+ static bool gGPUCached;                         /* boot-arg gpu_cached=1 */
+ 
+ /* What the last seconds' submissions were and cost here, for the log. */
+@@ -197,26 +1043,46 @@ static bool
+ gpuWait(uint32_t fence, uint64_t milliseconds)
+ {
+ 	uint64_t began = mach_absolute_time(), patience;
++	bool waited = false;
+ 
+ 	nanoseconds_to_absolutetime(milliseconds * NSEC_PER_MSEC, &patience);
+-	for (bool waited = false;; waited = true) {
++	for (unsigned rescued = 0;;) {
+ 		if (hakios_gpu_done(fence)) {
+ 			if (waited) {
+ 				gGPUStat.waits++;
+ 				gGPUStat.waiting += mach_absolute_time() - began;
+ 			}
++			if (rescued != 0) {
++				hakios_tl("gpu: submission %u came back after it was woken %u times\n", fence, rescued);
++			}
+ 			return true;
+ 		}
+-		if (mach_absolute_time() - began >= patience || gGPUReported) {
+-			break;                  /* (a GPU that has stopped answering is not waited for again) */
++		if (mach_absolute_time() - began < patience) {
++			waited = true;
++			IOLockUnlock(gGPULock);
++			delay_for_interval(GPU_ASK_AGAIN_US, NSEC_PER_USEC);
++			IOLockLock(gGPULock);
++			continue;
++		}
++		if (milliseconds < 1000 || rescued >= GPU_RESCUES) {
++			break;                  /* (woken as often as we dare: the core is not coming back) */
++		}
++		/*
++		 * The core has not answered for five whole seconds. That used to end the GPU for the
++		 * rest of the run, and freezing the screen is what that looked like from the phone: a
++		 * frame that is slow is not a frame that is lost. Report it once, ask whether the GMU
++		 * had let the core's power go, wake it with the ring given to it again, and count a
++		 * fresh patience from here.
++		 */
++		if (!gGPUReported) {
++			gGPUReported = true;
++			hakios_gpu_report("no answer");
+ 		}
+ 		IOLockUnlock(gGPULock);
+-		delay_for_interval(GPU_ASK_AGAIN_US, NSEC_PER_USEC);
++		hakios_gpu_rescue(fence);
+ 		IOLockLock(gGPULock);
+-	}
+-	if (milliseconds >= 1000 && !gGPUReported) {
+-		gGPUReported = true;
+-		hakios_gpu_report("no answer");
++		rescued++;
++		began = mach_absolute_time();
+ 	}
+ 	return false;
+ }
+@@ -967,14 +1833,56 @@ HakiosGPUUserClient::gemInfo(struct msm_gem_info * request)
+ 	return ret;
+ }
+ 
++/* Copy words of a buffer into the ring: through the kernel's view of it when it has one, page by page
++ * when it is the client's own pages.  Returns how many words were copied. */
++static uint32_t
++gpu_copy_words(uint32_t * into, uint32_t room, uint8_t * kernel, IOMemoryDescriptor * memory,
++    uint64_t at, uint32_t dwords)
++{
++	uint32_t kept = 0;
++
++	if (dwords < 2 || room == 0 || (kernel == NULL && memory == NULL)) {
++		return 0;
++	}
++	if (dwords > room) {
++		dwords = room;
++	}
++	if (kernel != NULL) {
++		memcpy(into, kernel + at, dwords * 4);
++		return dwords;
++	}
++	while (kept < dwords) {
++		IOByteCount length = 0;
++		addr64_t phys = memory->getPhysicalSegment(at + (uint64_t) kept * 4, &length, kIOMemoryMapperNone);
++		uint64_t room2 = (uint64_t) (dwords - kept) * 4;
++		uint32_t take;
++
++		if (phys == 0 || length == 0) {
++			break;
++		}
++		if ((uint64_t) length > room2) {
++			length = (IOByteCount) room2;
++		}
++		take = (uint32_t) length;
++		memcpy(into + kept, (const void *) (uintptr_t) phys, take);
++		if (take < 4) {
++			break;
++		}
++		kept += take / 4;
++	}
++	return kept;
++}
++
+ IOReturn
+ HakiosGPUUserClient::submit(struct msm_gem_submit * request)
+ {
+ 	struct msm_gem_submit_bo * bos = NULL;
+ 	struct msm_gem_submit_cmd * cmds = NULL;
+ 	uint64_t addresses[GPU_SUBMIT_CMDS];
+-	uint32_t words[GPU_SUBMIT_CMDS], count = 0;
++	uint32_t words[GPU_SUBMIT_CMDS], count = 0, nested = 0;
+ 	uint64_t began, nanos, again;
++	uint64_t entered = gGPUSlowUS ? mach_absolute_time() : 0;
++	uint64_t locking = 0, queued = 0, ringBegan = 0, ringEnded = 0;
+ 	IOReturn ret = kIOReturnBadArgument;
+ 
+ 	if (request->nr_cmds == 0 || request->nr_cmds > GPU_SUBMIT_CMDS || request->nr_bos == 0 || request->nr_bos > GPU_SUBMIT_BOS) {
+@@ -992,7 +1900,13 @@ HakiosGPUUserClient::submit(struct msm_gem_submit * request)
+ 		ret = kIOReturnVMError;
+ 		goto out;
+ 	}
++	if (entered) {
++		locking = mach_absolute_time();
++	}
+ 	IOLockLock(gGPULock);
++	if (entered) {
++		queued = mach_absolute_time();
++	}
+ 	/*
+ 	 * The GPU reads memory and writes memory. What this processor's cache holds of an IOSurface
+ 	 * (somebody has written it, or has read it, as the display's driver does, and the GPU is to
+@@ -1059,8 +1973,139 @@ HakiosGPUUserClient::submit(struct msm_gem_submit * request)
+ 		}
+ 		addresses[count] = b->address + cmds[i].submit_offset;
+ 		words[count++] = cmds[i].size / 4;
++		{                                 /* for the rescue, in a ring: the core stands on one of these, and its words are copied while they are still the client's to give */
++			const uint32_t *seen = (const uint32_t *) b->kernel;
++			uint32_t total = cmds[i].size / 4, into = total < GPU_COPY_WORDS ? total : GPU_COPY_WORDS;
++			uint32_t copy = gpuCopyNext, got = 0;
++			bool fits = false;
++
++			if (seen != NULL) {
++				memcpy(gpuCopyRing[copy], seen + cmds[i].submit_offset / 4, into * 4);
++				got = into;
++			} else if (b->memory != NULL) {
++				/*
++				 * A client's command stream has no kernel address, only pages, and this kernel is mapped one
++				 * to one with memory: take the words run by run, while they are still the pages the client
++				 * gave, because they may not be the client's by the time the core is found standing in them.
++				 */
++				uint64_t end = (uint64_t) cmds[i].submit_offset + cmds[i].size;
++
++				for (uint64_t offset = cmds[i].submit_offset; offset < end && got < into;) {
++					IOByteCount length = 0;
++					addr64_t phys = b->memory->getPhysicalSegment(offset, &length, kIOMemoryMapperNone);
++					uint64_t left = end - offset, room = (uint64_t) (into - got) * 4;
++					uint32_t take;
++
++					if (phys == 0 || length == 0) {
++						break;
++					}
++					if ((uint64_t) length > left) {
++						length = (IOByteCount) left;
++					}
++					take = (uint32_t) ((uint64_t) length < room ? (uint64_t) length : room);
++					memcpy(gpuCopyRing[copy] + got, (const void *)(uintptr_t) phys, take);
++					got += take / 4;
++					offset += take;
++				}
++			}
++
++			gpuStoppedAddress[gpuStoppedNext] = addresses[count - 1];
++			gpuStoppedMemory[gpuStoppedNext] = got != 0 ? gpuCopyRing[copy] : seen;
++			gpuStoppedWords[gpuStoppedNext] = total;
++			gpuStoppedWaitCount[gpuStoppedNext] = gpu_wait_census(gpuStoppedMemory[gpuStoppedNext], got,
++			    gpuStoppedWaits[gpuStoppedNext], &fits);
++			gpuStoppedFits[gpuStoppedNext] = fits;
++			/* the ones it jumps into are part of the picture too: keep them while the client still has them */
++			for (uint32_t at = 0; at + 3 < got && nested < GPU_NESTED_PER_CMD;) {
++				uint32_t word = gpuCopyRing[copy][at], count_words = gpu_packet_words(word);
++
++				if ((word >> 28) == 7 && ((word >> 16) & 0x7f) == 0x3f) {
++					uint64_t target = (uint64_t) gpuCopyRing[copy][at + 1] |
++					    ((uint64_t) gpuCopyRing[copy][at + 2] << 32);
++
++					uint32_t dwords = gpuCopyRing[copy][at + 3];
++					uint32_t slot = gpuNestedNext, kept2 = 0;
++					bool known = false;
++
++					/* the same buffer is named again and again by one stream: keep it once */
++					for (uint32_t k = 0; k < nested; k++) {
++						uint32_t j = (gpuNestedNext + GPU_NESTED_SLOTS - nested + k) % GPU_NESTED_SLOTS;
++
++						if (gpuNestedAddress[j] == target && gpuNestedKept[j] != 0) {
++							known = true;
++							break;
++						}
++					}
++					if (!known) {
++						gpuNestedAddress[slot] = target;
++						gpuNestedWords[slot] = dwords;
++						gpuNestedFence[slot] = 0;
++						if (b != NULL && target >= b->address && target < b->address + b->size) {
++							kept2 = gpu_copy_words(gpuNestedRing[slot], GPU_NESTED_WORDS, b->kernel,
++							    b->memory, target - b->address, dwords);
++						}
++						for (uint32_t i = 0; kept2 == 0 && i < GPU_BUFFERS; i++) {
++							struct gpu_buffer * o = &fBuffers[i];
++
++							if (o->memory != NULL && target >= o->address &&
++							    target < o->address + o->size) {
++								kept2 = gpu_copy_words(gpuNestedRing[slot], GPU_NESTED_WORDS,
++								    o->kernel, o->memory, target - o->address, dwords);
++							}
++						}
++						for (uint32_t i = 0; kept2 == 0 && i < GPU_KEPT; i++) {
++							if (fKept[i].memory != NULL && target >= fKept[i].address &&
++							    target < fKept[i].address + fKept[i].size) {
++								kept2 = gpu_copy_words(gpuNestedRing[slot], GPU_NESTED_WORDS,
++								    fKept[i].kernel, fKept[i].memory, target - fKept[i].address, dwords);
++							}
++						}
++						for (uint32_t i = 0; kept2 == 0 && i < GPU_LEFT; i++) {
++							if (fLeft[i].memory != NULL && target >= fLeft[i].address &&
++							    target < fLeft[i].address + fLeft[i].size) {
++								kept2 = gpu_copy_words(gpuNestedRing[slot], GPU_NESTED_WORDS, NULL,
++								    fLeft[i].memory, target - fLeft[i].address, dwords);
++							}
++						}
++						gpuNestedKept[slot] = kept2;
++						gpuNestedNext = (slot + 1) % GPU_NESTED_SLOTS;
++						nested++;
++					}
++				}
++				if (count_words == 0 || at + count_words > got) {
++					break;
++				}
++				at += count_words;
++			}
++			gpuCopyWords[copy] = got;
++			gpuCopyTotal[copy] = total;
++			gpuCopyAddress[copy] = addresses[count - 1];
++			gpuCopyFence[copy] = 0;      /* this submission's number, once the ring has taken it */
++			gpuCopyNext = (gpuCopyNext + 1) % GPU_COPY_SLOTS;
++			gpuStoppedNext = (gpuStoppedNext + 1) % GPU_STOPPED;
++		}
++	}
++	gpuStoppedCount = GPU_STOPPED;          /* the ring is searched whole: a slot never used says zero */
++	if (entered) {
++		ringBegan = mach_absolute_time();
+ 	}
+ 	request->fence = hakios_gpu_submit(addresses, words, count);
++	if (entered) {
++		ringEnded = mach_absolute_time();
++	}
++	for (uint32_t k = 0; request->fence != 0 && k < count; k++) {
++		uint32_t c = (gpuCopyNext + GPU_COPY_SLOTS - count + k) % GPU_COPY_SLOTS;
++
++		uint32_t i = (gpuStoppedNext + GPU_STOPPED - count + k) % GPU_STOPPED;
++
++		gpuStoppedFence[i] = request->fence;      /* the record of this command buffer is this submission's */
++		gpuCopyFence[c] = request->fence;         /* and so is the copy of its words */
++	}
++	for (uint32_t k = 0; request->fence != 0 && k < nested; k++) {
++		uint32_t n = (gpuNestedNext + GPU_NESTED_SLOTS - nested + k) % GPU_NESTED_SLOTS;
++
++		gpuNestedFence[n] = request->fence;        /* and the jumps it made are this submission's */
++	}
+ 	if (gpu_log && request->fence != 0) {
+ 		/* "tl: Q FENCE at US: N buffers, B of 4 MB or more, W words of commands": what was given (tl: q: what it took) */
+ 		uint32_t big = 0, all_words = 0;
+@@ -1147,6 +2192,16 @@ out:
+ 	if (cmds != NULL) {
+ 		IODelete(cmds, struct msm_gem_submit_cmd, request->nr_cmds);
+ 	}
++	if (ringEnded) {
++		uint64_t ended = mach_absolute_time();
++		uint64_t total = gpu_time_us(ended - entered);
++
++		if (total >= gGPUSlowUS) {
++			hakios_tl("gpu-phase: fence %u at %llu wall %llu us, copyin %llu, lock %llu, prepare %llu, ring %llu, finish %llu\n",
++			    request->fence, gpu_time_us(ended), total, gpu_time_us(locking - entered), gpu_time_us(queued - locking),
++			    gpu_time_us(ringBegan - queued), gpu_time_us(ringEnded - ringBegan), gpu_time_us(ended - ringEnded));
++		}
++	}
+ 	return ret;
+ }
+ 
+@@ -1221,6 +2276,7 @@ HakiosGPUUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments
+ 	struct gpu_buffer * b;
+ 	IOReturn ret = kIOReturnSuccess;
+ 	uint64_t zero = 0, patience, waitBegan;
++	uint64_t entered = gGPUSlowUS ? mach_absolute_time() : 0;
+ 
+ 	if (args->structureInput == NULL || size > sizeof(r) || fBuffers == NULL) {
+ 		return kIOReturnBadArgument;
+@@ -1322,5 +2378,14 @@ HakiosGPUUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments
+ 		}
+ 		memcpy(args->structureOutput, &r, args->structureOutputSize);
+ 	}
++	if (entered) {
++		uint64_t ended = mach_absolute_time();
++		uint64_t total = gpu_time_us(ended - entered);
++
++		if (total >= gGPUSlowUS) {
++			hakios_tl("gpu-method: selector %#x at %llu wall %llu us, result %#x\n",
++			    selector, gpu_time_us(ended), total, (unsigned)ret);
++		}
++	}
+ 	return ret;
+ }
+diff --git a/drivers/input/conf b/drivers/input/conf
+index 63d10a41296407857bf60649c74975206f70ada0..5fb52e52e9eceee1ea3c8977891303aee2486be4 100644
+--- a/drivers/input/conf
++++ b/drivers/input/conf
+@@ -14,6 +14,11 @@ driver GOODIX
+ 	help    the touch screen: a Goodix GT9916 ("Berlin-D") or a FocalTech FT3680 on SPI (touchscreen=1). The bus,
+ 	help    pins and supplies are the POCO X5 Pro's; another phone with one of these controllers changes those
+ 
++driver FTS
++	file    bsd/dev/hakios.fts.c
++	help    the touch screen: an STMicroelectronics FingerTipS controller on SPI (touchscreen=1). The bus,
++	help    pins and supplies are the MIX 4 (odin)'s; another phone with this controller changes those
++
+ driver BUTTONS
+ 	file    bsd/dev/hakios.buttons.c
+ 	help    the power and volume keys, read from the PMIC through the SPMI arbiter (buttons=1)
+diff --git a/drivers/input/hakios.fts.c b/drivers/input/hakios.fts.c
+new file mode 100644
+index 0000000000000000000000000000000000000000..aa5737d697601d28bf51513d16ace571ea41db0e
+--- /dev/null
++++ b/drivers/input/hakios.fts.c
+@@ -0,0 +1,932 @@
++/*
++ * The touch screen of the Xiaomi MIX 4 (odin): an STMicroelectronics FingerTipS controller on the SPI
++ * bus of the SoC's serial engine 11, as a source of touches for /dev/hakios-touch (sys/hakios.input.h).
++ * Only with boot-arg touchscreen=1.
++ *
++ * Like the Goodix driver of the POCO X5 Pro, this one does power, clocks, pins and SPI itself, because
++ * this kernel has no such frameworks.  Everything below belongs to odin (SM8350, "lahaina"):
++ *   power    the analog supply is a fixed regulator switched by GPIO 132 (high = on); the I/O supply is
++ *            LDO2 of the PM8350C ("ldoc2") at 1.8 V, switched through RPMh, as on redwood
++ *   clocks   serial engine 11 is QUPv3 wrapper 1 engine 3 ("s3"): the application processor votes for it
++ *            in GCC at 0x52008 (bits 18, 19, 20, 21 and 25) and its root clock is set to the crystal,
++ *            undivided, like the vendor kernel's driver does when it brings the bus up
++ *   pins     the four serial engine pins are GPIO 48-51 muxed to "qup11"; the interrupt line is GPIO 23,
++ *            the reset line GPIO 22
++ *   SPI      the serial engine ("GENI") in FIFO mode, polled: no interrupt of ours is used
++ *   chip     ST FTS: commands are the first byte of a write (0x87 read the FIFO, 0xFB read a hardware
++ *            register, 0xFA write one, 0xA0 scan mode), and a read that follows has one dummy byte in
++ *            front of the data (ftsHardware.h of the vendor's driver)
++ * The report layout (8 bytes an event, up to 32 a FIFO) is the vendor driver's: the high nibble of the
++ * first byte is the event (1 enter, 2 motion, 3 leave), the low nibble of the second the touch type, the
++ * high nibble of the second the finger, then the position, 16 bits an axis with super resolution on
++ * (x = event[3] << 8 | event[2], y = event[5] << 8 | event[4]), out of x_max 10800 and y_max 24000.
++ *
++ * Register layouts: drivers/soc/qcom/{qcom-geni-se,rpmh-rsc,cmd-db}.c, drivers/spi/spi-geni-qcom.c,
++ * drivers/clk/qcom/gcc-lahaina.c, drivers/input/touchscreen/fts_spi of the vendor's sm8350 kernel, and
++ * the phone's own device tree (arch/arm/boot/dts/vendor/qcom/odin-sm8350.dtsi, fts@0).
++ */
++#include <kern/clock.h>
++#include <kern/locks.h>
++#include <kern/thread.h>
++#include <libkern/libkern.h>
++#include <mach/mach_types.h>
++#include <pexpert/pexpert.h>
++#include <sys/hakios.input.h>
++#include <sys/systm.h>
++#include <kern/startup.h>
++
++extern void hakios_tl(const char *format, ...) __printflike(1, 2);
++
++extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
++extern vm_offset_t ml_io_map_wcomb(vm_offset_t phys_addr, vm_size_t size);
++extern kern_return_t thread_terminate(thread_t thread);
++
++/* RPMh's sequencer (TCS 0 of the RSC): the audio DSP's and the modem's drivers write the same slots */
++extern lck_mtx_t hakios_rsc_lock;
++
++static vm_offset_t tlmm, gcc, se, rsc, cmd_db;
++
++static inline uint32_t
++rd(vm_offset_t address)
++{
++	return *(volatile uint32_t *)address;
++}
++
++static inline void
++wr(vm_offset_t address, uint32_t value)
++{
++	*(volatile uint32_t *)address = value;
++}
++
++static void
++sleep_us(uint32_t us)
++{
++	delay_for_interval(us, NSEC_PER_USEC);
++}
++
++static void
++sleep_ms(uint32_t ms)
++{
++	delay_for_interval(ms, NSEC_PER_MSEC);
++}
++
++/* ---- pins (TLMM) ------------------------------------------------------------------------------- */
++
++#define TLMM_PHYS               0x0f100000UL
++#define TLMM_SIZE               0x100000UL
++#define GPIO_CFG(n)             (tlmm + 0x1000UL * (n))         /* [1:0] pull, [5:2] function, [8:6] drive, [9] output */
++#define GPIO_IO(n)              (tlmm + 0x1000UL * (n) + 4)     /* bit 0 in, bit 1 out */
++
++#define PIN_MISO                48
++#define PIN_MOSI                49
++#define PIN_CLK                 50
++#define PIN_CS                  51
++#define PIN_INT                 23      /* low = the chip has a report */
++#define PIN_RESET               22      /* low = in reset */
++#define PIN_AVDD                132     /* high = analog supply on */
++#define PIN_FUNCTION_SPI        1       /* "qup11" */
++
++#define PULL_NONE               0
++#define PULL_UP                 2
++
++static void
++gpio_configure(unsigned pin, unsigned function, unsigned pull, unsigned ma, bool output)
++{
++	wr(GPIO_CFG(pin), pull | function << 2 | (ma / 2 - 1) << 6 | (output ? 1u << 9 : 0));
++}
++
++static void
++gpio_set(unsigned pin, bool high)
++{
++	wr(GPIO_IO(pin), high ? 2 : 0);
++}
++
++static bool
++gpio_get(unsigned pin)
++{
++	return rd(GPIO_IO(pin)) & 1;
++}
++
++static void
++gpio_output(unsigned pin, bool high, unsigned pull, unsigned ma)
++{
++	gpio_set(pin, high);
++	gpio_configure(pin, 0, pull, ma, true);
++}
++
++/* ---- the I/O supply (RPMh) ----------------------------------------------------------------------- */
++
++#define CMD_DB_PHYS             0x80860000UL
++#define CMD_DB_SIZE             0x20000UL
++#define RSC_PHYS                0x18220000UL    /* the application processor's "DRV 2" */
++#define RSC_SIZE                0x10000UL
++#define TCS(reg)                (rsc + 0xd00 + (reg))
++#define TCS_IRQ_ENABLE          0x00
++#define TCS_IRQ_STATUS          0x04
++#define TCS_IRQ_CLEAR           0x08
++#define TCS_WAIT_FOR_COMPLETION 0x10
++#define TCS_CONTROL             0x14
++#define TCS_CONTROL_ENABLE      (1u << 16)
++#define TCS_CONTROL_TRIGGER     (1u << 24)
++#define TCS_STATUS              0x18
++#define TCS_CMD_ENABLE          0x1c
++#define TCS_CMD_MSGID(n)        (0x30 + 20 * (n))
++#define TCS_CMD_ADDR(n)         (0x34 + 20 * (n))
++#define TCS_CMD_DATA(n)         (0x38 + 20 * (n))
++#define MSGID_WRITE_4_BYTES     0x10008
++#define MSGID_RESPONSE          0x100
++
++#define VRM_VOLTAGE             0
++#define VRM_ENABLE              4
++#define VRM_MODE                8
++#define VRM_MODE_LDO_HPM        7
++
++struct cmd_db_slave {
++	uint16_t id, header_offset, data_offset, count, version, reserved[3];
++};
++struct cmd_db_header {
++	uint32_t version;
++	uint8_t magic[4];
++	struct cmd_db_slave slave[8];
++	uint32_t checksum, reserved;
++	uint8_t data[];
++};
++struct cmd_db_entry {
++	char id[8];
++	uint32_t priority[2];
++	uint32_t address;
++	uint16_t length, offset;
++};
++
++static uint32_t
++rpmh_address(const char *name)
++{
++	const struct cmd_db_header *db = (const struct cmd_db_header *)cmd_db;
++	char id[8] = { 0 };
++
++	if (db->magic[0] != 0xdb || db->magic[1] != 0x30 || db->magic[2] != 0x03 || db->magic[3] != 0x0c) {
++		hakios_tl("fts: no command database\n");
++		return 0;
++	}
++	strlcpy(id, name, sizeof(id));
++	for (unsigned s = 0; s < 8; s++) {
++		const struct cmd_db_slave *slave = &db->slave[s];
++		const struct cmd_db_entry *entry = (const struct cmd_db_entry *)(db->data + slave->header_offset);
++
++		if (slave->id == 0 || slave->header_offset >= CMD_DB_SIZE - 0x1000 || slave->count > 512) {
++			continue;
++		}
++		for (unsigned i = 0; i < slave->count; i++) {
++			if (memcmp(entry[i].id, id, sizeof(id)) == 0) {
++				return entry[i].address;
++			}
++		}
++	}
++	return 0;
++}
++
++static bool
++rpmh_wait(uint32_t reg, uint32_t mask, uint32_t value, const char *what)
++{
++	for (int i = 0; i < 2000; i++) {
++		if ((rd(TCS(reg)) & mask) == value) {
++			return true;
++		}
++		sleep_us(100);
++	}
++	hakios_tl("fts: RPMh: timeout waiting for %s (register %#x = %#x)\n", what, reg, rd(TCS(reg)));
++	return false;
++}
++
++static bool
++rpmh_write(const uint32_t *address, const uint32_t *data, unsigned count)
++{
++	uint32_t irq_enable;
++	bool done;
++
++	lck_mtx_lock(&hakios_rsc_lock);
++	irq_enable = rd(TCS(TCS_IRQ_ENABLE));
++	for (int i = 0; rd(TCS(TCS_STATUS)) == 0; i++) {
++		if (i > 2000) {
++			hakios_tl("fts: RPMh: the command slots stay busy\n");
++			lck_mtx_unlock(&hakios_rsc_lock);
++			return false;
++		}
++		sleep_us(100);
++	}
++	wr(TCS(TCS_CONTROL), rd(TCS(TCS_CONTROL)) & ~TCS_CONTROL_TRIGGER);
++	wr(TCS(TCS_CONTROL), rd(TCS(TCS_CONTROL)) & ~TCS_CONTROL_ENABLE);
++	wr(TCS(TCS_IRQ_CLEAR), 1);
++	for (unsigned i = 0; i < count; i++) {
++		wr(TCS(TCS_CMD_MSGID(i)), MSGID_WRITE_4_BYTES | MSGID_RESPONSE);
++		wr(TCS(TCS_CMD_ADDR(i)), address[i]);
++		wr(TCS(TCS_CMD_DATA(i)), data[i]);
++	}
++	wr(TCS(TCS_WAIT_FOR_COMPLETION), (1u << count) - 1);
++	wr(TCS(TCS_CMD_ENABLE), (1u << count) - 1);
++	wr(TCS(TCS_IRQ_ENABLE), irq_enable | 1);
++	wr(TCS(TCS_CONTROL), TCS_CONTROL_ENABLE);
++	wr(TCS(TCS_CONTROL), TCS_CONTROL_ENABLE | TCS_CONTROL_TRIGGER);
++
++	done = rpmh_wait(TCS_IRQ_STATUS, 1, 1, "the request");
++	wr(TCS(TCS_CONTROL), rd(TCS(TCS_CONTROL)) & ~TCS_CONTROL_TRIGGER);
++	wr(TCS(TCS_CONTROL), rd(TCS(TCS_CONTROL)) & ~TCS_CONTROL_ENABLE);
++	wr(TCS(TCS_CMD_ENABLE), 0);
++	wr(TCS(TCS_WAIT_FOR_COMPLETION), 0);
++	wr(TCS(TCS_IRQ_CLEAR), 1);
++	wr(TCS(TCS_IRQ_ENABLE), irq_enable);
++	lck_mtx_unlock(&hakios_rsc_lock);
++	return done;
++}
++
++static bool
++io_supply_on(void)
++{
++	uint32_t base = rpmh_address("ldoc2");
++	uint32_t address[3] = { base + VRM_VOLTAGE, base + VRM_ENABLE, base + VRM_MODE };
++	uint32_t data[3] = { 1800, 1, VRM_MODE_LDO_HPM };
++
++	if (base == 0 || (base >> 16 & 0xf) != 4) {
++		hakios_tl("fts: RPMh: no regulator \"ldoc2\" (address %#x)\n", base);
++		return false;
++	}
++	if (!rpmh_write(address, data, 3)) {
++		return false;
++	}
++	hakios_tl("fts: I/O supply on (1.8 V at %#x)\n", base);
++	return true;
++}
++
++/* ---- clocks (GCC) -------------------------------------------------------------------------------- */
++
++#define GCC_PHYS                0x00100000UL
++#define GCC_SIZE                0x60000UL
++#define GCC_VOTE                (gcc + 0x52008)
++#define VOTE_WRAP1_CORE_2X      (1u << 18)
++#define VOTE_WRAP1_CORE         (1u << 19)
++#define VOTE_WRAP1_M_AHB        (1u << 20)
++#define VOTE_WRAP1_S_AHB        (1u << 21)
++#define VOTE_WRAP1_S3           (1u << 25)     /* serial engine 11 is s3 of wrapper 1 */
++#define GCC_S3_CBCR             (gcc + 0x1839c) /* bit 31: the clock is off */
++#define GCC_S3_CMD              (gcc + 0x183a0) /* bit 0: take the new configuration */
++#define GCC_S3_CFG              (gcc + 0x183a4) /* [4:0] 2*divider-1, [10:8] source, [13:12] mode */
++#define CLOCK_OFF               (1u << 31)
++#define XO_HZ                   19200000
++
++static uint32_t se_source_hz;
++
++static bool
++clocks_on(void)
++{
++	wr(GCC_VOTE, rd(GCC_VOTE) | VOTE_WRAP1_CORE_2X | VOTE_WRAP1_CORE | VOTE_WRAP1_M_AHB | VOTE_WRAP1_S_AHB);
++	/* the crystal, undivided: source 0, divider 1 */
++	wr(GCC_S3_CFG, (rd(GCC_S3_CFG) & ~0x371fu) | 1);
++	wr(GCC_S3_CMD, rd(GCC_S3_CMD) | 1);
++	for (int i = 0; i < 500 && (rd(GCC_S3_CMD) & 1); i++) {
++		sleep_us(10);
++	}
++	if (rd(GCC_S3_CMD) & 1) {
++		hakios_tl("fts: the serial engine's clock does not take its configuration (%#x)\n", rd(GCC_S3_CMD));
++		return false;
++	}
++	se_source_hz = XO_HZ;
++	wr(GCC_VOTE, rd(GCC_VOTE) | VOTE_WRAP1_S3);
++	for (int i = 0; i < 1000; i++) {
++		if (!(rd(GCC_S3_CBCR) & CLOCK_OFF)) {
++			return true;
++		}
++		sleep_us(10);
++	}
++	hakios_tl("fts: the serial engine's clock stays off: %#x\n", rd(GCC_S3_CBCR));
++	return false;
++}
++
++/* ---- SPI through the serial engine (GENI) ---------------------------------------------------------- */
++
++#define SE_PHYS                 0x00a8c000UL    /* qupv3_se11_spi, wrapper 1 engine 3 */
++#define SE_SIZE                 0x4000UL
++#define GENI_FORCE_DEFAULT      (se + 0x020)
++#define GENI_OUTPUT_CTRL        (se + 0x024)
++#define GENI_CGC_CTRL           (se + 0x028)
++#define GENI_STATUS             (se + 0x040)
++#define GENI_SER_M_CLK_CFG      (se + 0x048)
++#define GENI_IF_DISABLE_RO      (se + 0x064)
++#define GENI_FW_REVISION_RO     (se + 0x068)    /* [15:8] protocol: 1 = SPI */
++#define GENI_CLK_SEL            (se + 0x07c)
++#define SPI_CPHA                (se + 0x224)
++#define SPI_LOOPBACK            (se + 0x22c)
++#define SPI_CPOL                (se + 0x230)
++#define SPI_DEMUX_OUTPUT_INV    (se + 0x24c)
++#define SPI_DEMUX_SEL           (se + 0x250)
++#define GENI_BYTE_GRAN          (se + 0x254)
++#define GENI_DMA_MODE_EN        (se + 0x258)
++#define SPI_TRANS_CFG           (se + 0x25c)
++#define GENI_TX_PACKING_CFG0    (se + 0x260)
++#define GENI_TX_PACKING_CFG1    (se + 0x264)
++#define SPI_WORD_LEN            (se + 0x268)
++#define SPI_TX_TRANS_LEN        (se + 0x26c)
++#define SPI_RX_TRANS_LEN        (se + 0x270)
++#define SPI_DELAY_COUNTERS      (se + 0x278)
++#define GENI_RX_PACKING_CFG0    (se + 0x284)
++#define GENI_RX_PACKING_CFG1    (se + 0x288)
++#define GENI_M_CMD0             (se + 0x600)
++#define GENI_M_CMD_CTRL         (se + 0x604)
++#define GENI_M_IRQ_STATUS       (se + 0x610)
++#define GENI_M_IRQ_EN           (se + 0x614)
++#define GENI_M_IRQ_CLEAR        (se + 0x618)
++#define GENI_S_IRQ_CLEAR        (se + 0x648)
++#define GENI_TX_FIFO            (se + 0x700)
++#define GENI_RX_FIFO            (se + 0x780)
++#define GENI_TX_FIFO_STATUS     (se + 0x800)
++#define GENI_RX_FIFO_STATUS     (se + 0x804)
++#define GENI_TX_WATERMARK       (se + 0x80c)
++#define GENI_RX_WATERMARK       (se + 0x810)
++#define GENI_RX_RFR_WATERMARK   (se + 0x814)
++#define SE_DMA_TX_IRQ_CLR       (se + 0xc44)
++#define SE_DMA_RX_IRQ_CLR       (se + 0xd44)
++#define SE_GSI_EVENT_EN         (se + 0xe18)
++#define SE_IRQ_EN               (se + 0xe1c)
++#define SE_HW_PARAM_0           (se + 0xe24)
++#define SE_DMA_GENERAL_CFG      (se + 0xe30)
++
++#define M_CMD_DONE              (1u << 0)
++#define M_CMD_CANCEL            (1u << 4)
++#define M_CMD_ABORT             (1u << 5)
++#define M_ERRORS                ((1u << 1) | (1u << 2) | (1u << 3) | (1u << 24) | (1u << 25) | (1u << 28) | (1u << 29))
++#define SPI_FULL_DUPLEX         (3u << 27)
++
++static uint32_t fifo_depth;
++
++static const char *
++geni_spi_init(void)
++{
++	uint32_t divider;
++
++	if ((rd(GENI_FW_REVISION_RO) >> 8 & 0xff) != 1) {
++		return "the serial engine has no SPI firmware";
++	}
++	if (rd(GENI_IF_DISABLE_RO) & 1) {
++		return "the serial engine's FIFO interface is disabled";
++	}
++	fifo_depth = rd(SE_HW_PARAM_0) >> 16 & 0x3f;
++	if (fifo_depth < 4) {
++		return "the serial engine reports no FIFO";
++	}
++	wr(SE_GSI_EVENT_EN, 0);
++	wr(GENI_M_IRQ_CLEAR, 0xffffffff);
++	wr(GENI_S_IRQ_CLEAR, 0xffffffff);
++	wr(SE_DMA_TX_IRQ_CLR, 0xffffffff);
++	wr(SE_DMA_RX_IRQ_CLR, 0xffffffff);
++	wr(GENI_CGC_CTRL, rd(GENI_CGC_CTRL) | 0x7f);
++	wr(SE_DMA_GENERAL_CFG, rd(SE_DMA_GENERAL_CFG) | 0xf);
++	wr(GENI_OUTPUT_CTRL, 0x7f);
++	wr(GENI_FORCE_DEFAULT, 1);
++	wr(GENI_DMA_MODE_EN, rd(GENI_DMA_MODE_EN) & ~1u);
++	wr(GENI_RX_WATERMARK, fifo_depth - 3);
++	wr(GENI_RX_RFR_WATERMARK, fifo_depth - 2);
++	wr(GENI_TX_WATERMARK, 0);
++	wr(SE_IRQ_EN, rd(SE_IRQ_EN) | 0xf);
++	wr(GENI_M_IRQ_EN, rd(GENI_M_IRQ_EN) | 0x7fc0007f);
++
++	wr(SPI_LOOPBACK, 0);
++	wr(SPI_DEMUX_SEL, 0);
++	wr(SPI_CPHA, 0);
++	wr(SPI_CPOL, 0);
++	wr(SPI_DEMUX_OUTPUT_INV, 0);
++	wr(SPI_TRANS_CFG, rd(SPI_TRANS_CFG) & ~2u);
++	wr(SPI_DELAY_COUNTERS, 0);
++	wr(GENI_TX_PACKING_CFG0, 0x0007f8fe);
++	wr(GENI_TX_PACKING_CFG1, 0x000ffefe);
++	wr(GENI_RX_PACKING_CFG0, 0x0007f8fe);
++	wr(GENI_RX_PACKING_CFG1, 0x000ffefe);
++	wr(GENI_BYTE_GRAN, 0);
++	wr(SPI_WORD_LEN, 8 - 4);
++
++	divider = (se_source_hz + 7000000 - 1) / 7000000;
++	wr(GENI_CLK_SEL, 0);
++	wr(GENI_SER_M_CLK_CFG, (divider ? divider : 1) << 4 | 1);
++	return NULL;
++}
++
++static void
++geni_drain(uint8_t *rx, uint32_t length, uint32_t *received)
++{
++	uint32_t status = rd(GENI_RX_FIFO_STATUS), words = status & 0x01ffffff, bytes = words * 4;
++
++	if (status & 0x80000000u) {
++		uint32_t valid = status >> 28 & 7;
++
++		if (valid && valid < 4) {
++			bytes -= 4 - valid;
++		}
++	}
++	for (uint32_t i = 0; i < words; i++) {
++		uint32_t word = rd(GENI_RX_FIFO);
++
++		for (int j = 0; j < 4 && bytes; j++, bytes--) {
++			if (*received < length) {
++				if (rx) {
++					rx[*received] = (uint8_t)(word >> (8 * j));
++				}
++				(*received)++;
++			}
++		}
++	}
++}
++
++static void
++geni_recover(void)
++{
++	wr(GENI_M_CMD_CTRL, 1u << 2);
++	for (int i = 0; i < 2000 && !(rd(GENI_M_IRQ_STATUS) & M_CMD_CANCEL); i++) {
++		sleep_us(100);
++	}
++	if (!(rd(GENI_M_IRQ_STATUS) & M_CMD_CANCEL)) {
++		wr(GENI_M_CMD_CTRL, 1u << 1);
++		for (int i = 0; i < 2000 && !(rd(GENI_M_IRQ_STATUS) & M_CMD_ABORT); i++) {
++			sleep_us(100);
++		}
++	}
++	for (int i = 0; i < 64 && (rd(GENI_RX_FIFO_STATUS) & 0x01ffffff); i++) {
++		(void)rd(GENI_RX_FIFO);
++	}
++	wr(GENI_M_IRQ_CLEAR, 0xffffffff);
++}
++
++/* One transfer with the chip selected throughout: `length` bytes out (zeros without tx) and as many in. */
++static bool
++geni_transfer(const uint8_t *tx, uint8_t *rx, uint32_t length)
++{
++	static unsigned complaints;
++	uint32_t sent = 0, received = 0, status = 0;
++	uint64_t deadline;
++
++	for (int i = 0; rd(GENI_STATUS) & 1; i++) {
++		if (i > 2000) {
++			geni_recover();
++			break;
++		}
++		sleep_us(100);
++	}
++	wr(GENI_M_IRQ_CLEAR, 0xffffffff);
++	wr(SPI_TX_TRANS_LEN, length);
++	wr(SPI_RX_TRANS_LEN, length);
++	wr(GENI_M_CMD0, SPI_FULL_DUPLEX);
++	clock_interval_to_deadline(200, NSEC_PER_MSEC, &deadline);
++	while (mach_absolute_time() < deadline) {
++		while (sent < length && (rd(GENI_TX_FIFO_STATUS) & 0x0fffffff) + 1 < fifo_depth) {
++			uint32_t word = 0;
++
++			for (int j = 0; j < 4 && sent < length; j++, sent++) {
++				word |= (uint32_t)(tx ? tx[sent] : 0) << (8 * j);
++			}
++			wr(GENI_TX_FIFO, word);
++		}
++		status = rd(GENI_M_IRQ_STATUS);
++		geni_drain(rx, length, &received);
++		if (status & M_ERRORS) {
++			break;
++		}
++		if (status & M_CMD_DONE) {
++			geni_drain(rx, length, &received);
++			wr(GENI_M_IRQ_CLEAR, status);
++			if (received == length) {
++				return true;
++			}
++			break;
++		}
++	}
++	if (complaints++ < 8) {
++		hakios_tl("fts: SPI transfer of %u bytes failed: status %#x, sent %u, received %u\n", length, status, sent,
++		    received);
++	}
++	geni_recover();
++	return false;
++}
++
++/* ---- the chip (ST FTS) ------------------------------------------------------------------------------ */
++
++#define FTS_CMD_READ_FIFO       0x87
++#define FTS_CMD_HW_REG_R        0xFB
++#define FTS_CMD_SCAN_MODE       0xA0
++#define FTS_ADDR_CHIP_ID        0x20000000u
++#define FTS_ADDR_FW_VERSION     0x20000004u
++#define FTS_EVENT_SIZE          8
++#define FTS_FIFO_DEPTH          32
++#define FTS_SCAN_MODE_ACTIVE    0x00
++#define FTS_MAX_X               10800   /* the panel's range, from the device tree */
++#define FTS_MAX_Y               24000
++
++static const char *
++chip_name(void)
++{
++	return "ST FTS";
++}
++
++/* Write `length` bytes (the command first) and, when `rx` is not NULL, read `rxlen` bytes after one dummy.
++ * One SPI transaction: the command and the clocking of the answer are the same GENI command, so the
++ * chip selects stays asserted in between, which is what the chip expects (ftsIO.c of the vendor driver
++ * sends the command and the read as two transfers of one spi_message).
++ */
++static bool
++fts_write_read(const uint8_t *cmd, uint32_t length, uint8_t *out, uint32_t rxlen)
++{
++	uint8_t tx[64 + 1], rx[64 + 1];
++	uint32_t total;
++
++	if (length > sizeof(tx) - 1) {
++		return false;
++	}
++	if (!out) {
++		return geni_transfer(cmd, NULL, length);
++	}
++	if (rxlen > sizeof(tx) - 1 - length) {
++		rxlen = sizeof(tx) - 1 - length;
++	}
++	total = length + rxlen + 1;
++	memset(tx, 0, sizeof(tx));
++	memcpy(tx, cmd, length);
++	if (!geni_transfer(tx, rx, total)) {
++		return false;
++	}
++	memcpy(out, rx + length + 1, rxlen);
++	return true;
++}
++
++static bool
++fts_hw_read(uint32_t address, uint8_t *out, uint32_t length)
++{
++	uint8_t cmd[5] = { FTS_CMD_HW_REG_R, (uint8_t)(address >> 24), (uint8_t)(address >> 16), (uint8_t)(address >> 8),
++		           (uint8_t)address };
++
++	return fts_write_read(cmd, sizeof(cmd), out, length);
++}
++
++static bool
++fts_read_fifo(uint8_t *out, uint32_t length)
++{
++	uint8_t cmd[1] = { FTS_CMD_READ_FIFO };
++
++	return fts_write_read(cmd, sizeof(cmd), out, length);
++}
++
++static bool
++fts_scan_mode(uint8_t mode, uint8_t settings)
++{
++	uint8_t cmd[3] = { FTS_CMD_SCAN_MODE, mode, settings };
++
++	return geni_transfer(cmd, NULL, sizeof(cmd));
++}
++
++/* ---- the driver ------------------------------------------------------------------------------------- */
++
++static unsigned poll_us = 4000;
++static unsigned flip;
++static unsigned idle_looks;
++
++static void
++chip_power(bool on)
++{
++	gpio_output(PIN_AVDD, on, PULL_NONE, 2);
++	sleep_ms(10);
++}
++
++static void
++chip_reset(void)
++{
++	gpio_output(PIN_RESET, false, PULL_NONE, 6);
++	sleep_ms(10);
++	gpio_set(PIN_RESET, true);
++	sleep_ms(50);
++}
++
++/* Wait for the controller-ready event (0x03) the chip sends after a reset, and report what else came. */
++static bool
++wait_controller_ready(unsigned timeout_ms)
++{
++	uint8_t events[FTS_EVENT_SIZE * FTS_FIFO_DEPTH];
++
++	for (unsigned waited = 0; waited < timeout_ms; waited += 5) {
++		if (!gpio_get(PIN_INT)) {
++			memset(events, 0, sizeof(events));
++			if (fts_read_fifo(events, FTS_EVENT_SIZE)) {
++				hakios_tl("fts: after the reset the FIFO holds %02x %02x %02x %02x %02x %02x %02x %02x\n",
++				    events[0], events[1], events[2], events[3], events[4], events[5], events[6], events[7]);
++				if (events[0] >> 4 == 0x0) {
++					return true;
++				}
++			}
++		}
++		sleep_ms(5);
++	}
++	return false;
++}
++
++static unsigned fts_kinds[16];	/* which kinds of touch the controller reported; see report_events */
++static unsigned fts_other[16];	/* retained controller status/error/ready event counts */
++static unsigned fts_fifo_failures;
++
++static void
++report_events(uint8_t *events, unsigned count)
++{
++	for (unsigned i = 0; i < count; i++) {
++		uint8_t *event = events + i * FTS_EVENT_SIZE;
++		unsigned id = event[0] >> 4, type = event[1] & 0x0f, finger = event[1] >> 4;
++		uint32_t x, y;
++
++		if (event[0] == 0) {
++			return;
++		}
++		if (id != 1 && id != 2 && id != 3) {
++			if (++fts_other[id] <= 8) {
++				hakios_tl("fts: non-touch event kind %u count %u: %02x %02x %02x %02x %02x %02x %02x %02x\n",
++				    id, fts_other[id], event[0], event[1], event[2], event[3], event[4], event[5], event[6], event[7]);
++			}
++			continue;
++		}
++		if (type < 16) {
++			fts_kinds[type]++;
++		}
++		x = ((uint32_t)event[3] << 8 | event[2]) * 65535u / FTS_MAX_X;
++		y = ((uint32_t)event[5] << 8 | event[4]) * 65535u / FTS_MAX_Y;
++		if (flip) {
++			x = 65535u - x;
++		}
++		/*
++		 * What event[1] & 0x0f says touched the glass: 1 a finger, 2 a glove,
++		 * 3 a stylus, 4 a palm (ftsSoftware.h, TOUCH_TYPE_*). iOS has no use for
++		 * the distinction, and a press and a move used to be dropped unless it
++		 * was the 0 none of our reports ever carries, which left the window
++		 * server with lifts only -- a finger that never landed on the glass.
++		 */
++		if (id == 3) {
++			hakios_touch_post(HAKIOS_TOUCH_UP, finger, x, y);
++		} else {
++			hakios_touch_post(id == 1 ? HAKIOS_TOUCH_DOWN : HAKIOS_TOUCH_MOVE, finger, x, y);
++		}
++	}
++}
++
++static void
++drain_fifo(void)
++{
++	uint8_t data[FTS_EVENT_SIZE * FTS_FIFO_DEPTH];
++	unsigned remaining;
++
++	memset(data, 0, sizeof(data));
++	if (!fts_read_fifo(data, FTS_EVENT_SIZE)) {
++		fts_fifo_failures++;
++		if (fts_fifo_failures <= 8 || fts_fifo_failures % 64 == 0) {
++			hakios_tl("fts: FIFO first read failed, total %u, interrupt line %s\n", fts_fifo_failures,
++			    gpio_get(PIN_INT) ? "high" : "low");
++		}
++		return;
++	}
++	remaining = data[7] & 0x1f;
++	if (remaining > FTS_FIFO_DEPTH - 1) {
++		remaining = FTS_FIFO_DEPTH - 1;
++	}
++	if (remaining && !fts_read_fifo(data + FTS_EVENT_SIZE, FTS_EVENT_SIZE * remaining)) {
++		fts_fifo_failures++;
++		if (fts_fifo_failures <= 8 || fts_fifo_failures % 64 == 0) {
++			hakios_tl("fts: FIFO remaining read failed (%u events), total %u, interrupt line %s\n",
++			    remaining, fts_fifo_failures, gpio_get(PIN_INT) ? "high" : "low");
++		}
++		/* Only the first event was read successfully; do not parse a partial SPI response. */
++		remaining = 0;
++	}
++	report_events(data, remaining + 1);
++}
++
++#include <kern/thread_call.h>
++
++static thread_call_t fts_probe_call;
++static void fts_probe(void *arg0, void *arg1);
++
++static volatile uint32_t fts_stage;
++static volatile uint32_t fts_attempts;
++static uint32_t fts_live;	/* one live poller, ever: see fts_thread */
++
++static void fts_watchdog(void *arg0, void *arg1);
++
++static void
++fts_thread(void)
++{
++	/* Three code paths (EARLY_BOOT startup, bsd_init, the device open hook) may all
++	 * start this thread. They contend on one SPI bus, so let exactly one proceed. */
++	if (!__sync_bool_compare_and_swap(&fts_live, 0, 1)) {
++		hakios_tl("fts: thread: already live, this starter returns\n");
++		return;
++	}
++	uint8_t id[2] = { 0, 0 };
++	const char *why;
++	unsigned reports = 0, looks = 0, attempts = 0;
++
++	tlmm = ml_io_map(TLMM_PHYS, TLMM_SIZE);
++	gcc = ml_io_map(GCC_PHYS, GCC_SIZE);
++	se = ml_io_map(SE_PHYS, SE_SIZE);
++	rsc = ml_io_map(RSC_PHYS, RSC_SIZE);
++	cmd_db = ml_io_map(CMD_DB_PHYS, CMD_DB_SIZE);
++	PE_parse_boot_argn("touch_flip", &flip, sizeof(flip));
++	PE_parse_boot_argn("fts_poll_us", &poll_us, sizeof(poll_us));
++	if (poll_us < 1000) {
++		poll_us = 1000;
++	}
++	idle_looks = 1000000 / poll_us / 8;
++	sleep_ms(20000);
++
++	for (;;) {
++		attempts++;
++		fts_attempts = attempts;
++		fts_stage = 0;
++		hakios_tl("fts: attempt %u: bringing the touch screen up\n", attempts);
++		if (!tlmm || !gcc || !se || !rsc || !cmd_db) {
++			hakios_tl("fts: attempt %u: cannot map the registers: tlmm %p gcc %p se %p rsc %p cmd_db %p\n",
++			    attempts, (void *)tlmm, (void *)gcc, (void *)se, (void *)rsc, (void *)cmd_db);
++			sleep_ms(3000);
++			continue;
++		}
++		fts_stage = 1;
++		gpio_output(PIN_RESET, false, PULL_NONE, 6);
++		chip_power(false);
++		sleep_ms(20);
++		fts_stage = 2;
++		chip_power(true);
++		fts_stage = 3;
++		if (!io_supply_on()) {
++			hakios_tl("fts: attempt %u: the I/O supply did not come up\n", attempts);
++			sleep_ms(3000);
++			continue;
++		}
++		fts_stage = 4;
++		if (!clocks_on()) {
++			hakios_tl("fts: attempt %u: the clocks did not come up\n", attempts);
++			sleep_ms(3000);
++			continue;
++		}
++		gpio_configure(PIN_MISO, PIN_FUNCTION_SPI, PULL_NONE, 6, false);
++		gpio_configure(PIN_MOSI, PIN_FUNCTION_SPI, PULL_NONE, 6, false);
++		gpio_configure(PIN_CLK, PIN_FUNCTION_SPI, PULL_NONE, 6, false);
++		gpio_configure(PIN_CS, PIN_FUNCTION_SPI, PULL_NONE, 6, false);
++		gpio_configure(PIN_INT, 0, PULL_UP, 2, false);
++		fts_stage = 5;
++		if ((why = geni_spi_init()) != NULL) {
++			hakios_tl("fts: attempt %u: %s (revision %#x status %#x)\n", attempts, why,
++			    (unsigned)rd(GENI_FW_REVISION_RO), (unsigned)rd(GENI_STATUS));
++			sleep_ms(3000);
++			continue;
++		}
++		hakios_tl("fts: attempt %u: the serial engine is up: protocol %u, FIFO %u words (revision %#x)\n", attempts,
++		    (unsigned)(rd(GENI_FW_REVISION_RO) >> 8 & 0xff), fifo_depth, (unsigned)rd(GENI_FW_REVISION_RO));
++		fts_stage = 6;
++		chip_reset();
++		fts_stage = 7;
++		if (!wait_controller_ready(1000)) {
++			hakios_tl("fts: attempt %u: the chip did not say it is ready (interrupt line %s)\n", attempts,
++			    gpio_get(PIN_INT) ? "high" : "low");
++		}
++		fts_stage = 8;
++		if (fts_hw_read(FTS_ADDR_CHIP_ID, id, sizeof(id))) {
++			hakios_tl("fts: attempt %u: chip id %02x %02x\n", attempts, id[0], id[1]);
++		} else {
++			hakios_tl("fts: attempt %u: the chip id did not come back\n", attempts);
++		}
++		if (fts_hw_read(FTS_ADDR_FW_VERSION, id, sizeof(id))) {
++			hakios_tl("fts: attempt %u: firmware version %02x %02x\n", attempts, id[0], id[1]);
++		}
++		fts_stage = 9;
++		if (!fts_scan_mode(FTS_SCAN_MODE_ACTIVE, 0x03)) {
++			hakios_tl("fts: attempt %u: cannot set the scan mode\n", attempts);
++		}
++		break;
++	}
++
++		fts_stage = 10;
++	hakios_tl("fts: the touch screen is up after %u attempts\n", attempts);
++	for (;;) {
++		looks++;
++		if (!gpio_get(PIN_INT)) {
++			reports++;
++			drain_fifo();
++		}
++		if (looks % (1000000 / poll_us) == 0) {
++			hakios_tl("fts: so far %u reports in %u looks (%u bad), finger %u glove %u stylus %u palm %u, interrupt line %s\n",
++			    reports, looks, fts_fifo_failures, fts_kinds[1], fts_kinds[2], fts_kinds[3], fts_kinds[4],
++			    gpio_get(PIN_INT) ? "high" : "low");
++		}
++		sleep_us(poll_us);
++	}
++}
++
++void
++hakios_fts_init(void)
++{
++	thread_t thread;
++	uint32_t enabled = 0;
++	boolean_t parsed;
++
++	parsed = PE_parse_boot_argn("touchscreen", &enabled, sizeof(enabled));
++	hakios_tl("fts: init: called, parsed=%d enabled=%u\n", (int)parsed, (unsigned)enabled);
++	if (!parsed) {
++		enabled = 1;
++	}
++	if (!enabled) {
++		return;
++	}
++	if (kernel_thread_start((thread_continue_t)fts_thread, NULL, &thread) == KERN_SUCCESS) {
++		thread_deallocate(thread);
++		hakios_tl("fts: init: touch thread started\n");
++	} else {
++		hakios_tl("fts: init: cannot start the touch thread\n");
++	}
++	if (kernel_thread_start((thread_continue_t)fts_watchdog, NULL, &thread) == KERN_SUCCESS) {
++		thread_deallocate(thread);
++	}
++	fts_probe_call = thread_call_allocate(fts_probe, NULL);
++	if (fts_probe_call != NULL) {
++		uint64_t deadline = 0;
++		clock_interval_to_deadline(30, NSEC_PER_SEC, &deadline);
++		thread_call_enter_delayed(fts_probe_call, deadline);
++		hakios_tl("fts: init: probe scheduled\n");
++	}
++}
++
++static void
++fts_boot(void)
++{
++	thread_t thread;
++	uint32_t off = 0;
++
++	if (PE_parse_boot_argn("fts_off", &off, sizeof(off)) && off) {
++		hakios_tl("fts: boot: disabled by fts_off\n");
++		return;
++	}
++	if (kernel_thread_start((thread_continue_t)fts_thread, NULL, &thread) == KERN_SUCCESS) {
++		thread_deallocate(thread);
++		hakios_tl("fts: boot: the touch thread is running\n");
++	} else {
++		hakios_tl("fts: boot: cannot start the touch thread\n");
++	}
++	if (kernel_thread_start((thread_continue_t)fts_watchdog, NULL, &thread) == KERN_SUCCESS) {
++		thread_deallocate(thread);
++	}
++}
++
++STARTUP(EARLY_BOOT, STARTUP_RANK_LAST, fts_boot);
++
++static void
++fts_watchdog(void *arg0, void *arg1)
++{
++	static const char *names[] = { "start", "pins", "power", "io-supply", "clocks", "geni",
++	    "reset", "ready", "chip-id", "scan-mode", "running" };
++	(void)arg0;
++	(void)arg1;
++	sleep_ms(25000);
++	for (;;) {
++		uint32_t s = fts_stage;
++		if (s > 10) {
++			s = 10;
++		}
++		hakios_tl("fts: watchdog: stage %u (%s), attempt %u\n", s, names[s], fts_attempts);
++		sleep_ms(2000);
++	}
++}
++
++static thread_call_t fts_probe_call;
++
++static void
++fts_probe(void *arg0, void *arg1)
++{
++	(void)arg0;
++	(void)arg1;
++	hakios_tl("fts: probe: the deferred call ran, stage %u, attempts %u\n", (unsigned)fts_stage, (unsigned)fts_attempts);
++}
++
++
++/*
++ * Keep the bring-up out of bsd_init: a thread cannot be started there (thread_call_allocate and
++ * kernel_thread_start both fail that early), so the touch service starts us when it opens the device.
++ */
++static uint32_t fts_started;
++
++void
++hakios_fts_open(void)
++{
++	thread_t thread;
++
++	/* the open hook must not loop: see below */
++	hakios_tl("fts: open: the device was opened, started %u\n", fts_started);
++	/* the open hook must not loop: fts_thread() and fts_watchdog() never return, and running
++	   either of them inline here is what kept the touch service inside open() forever */
++	if (fts_started) {
++		return;
++	}
++	fts_started = 1;
++	if (kernel_thread_start((thread_continue_t) fts_thread, NULL, &thread) == KERN_SUCCESS) {
++		thread_deallocate(thread);
++		hakios_tl("fts: open: the touch thread is running\n");
++	} else {
++		hakios_tl("fts: open: cannot start the touch thread\n");
++		fts_started = 0;
++	}
++}
+diff --git a/drivers/input/hakios.input.c b/drivers/input/hakios.input.c
+index 8452a556844e5dd62277ebc19390bd761e71bc0e..d14c9674fa3921b70d1069ec4855aa3f0f493efb 100644
+--- a/drivers/input/hakios.input.c
++++ b/drivers/input/hakios.input.c
+@@ -14,7 +14,7 @@
+ #include <sys/uio.h>
+ #include <pexpert/pexpert.h>
+ 
+-#define TOUCH_QUEUE     512             /* records; a power of two */
++#define TOUCH_QUEUE     2048            /* records; a power of two, 64 KB of them */
+ 
+ /*
+  * Boot-arg touch_lat=1: for measuring how long a touch takes to reach the panel, a line for every
+@@ -60,6 +60,12 @@ static LCK_GRP_DECLARE(touch_lck_grp, "hakios-touch");
+ static LCK_MTX_DECLARE(touch_lock, &touch_lck_grp);
+ static struct hakios_touch touch_queue[TOUCH_QUEUE];
+ static uint32_t touch_head, touch_tail;        /* read from head, add at tail */
++/*
++ * What the queue had to throw away is the story of a reader that cannot keep up, and the log is
++ * the only place to read it from here: report them with the feel of the last strokes.
++ */
++static unsigned reported_motion, reported_press;
++static unsigned dropped_motion, dropped_press;
+ 
+ /*
+  * The way out when nothing else is at hand: five fingers held on the screen for a second and a
+@@ -141,6 +147,13 @@ touch_feel_add(uint32_t type, uint32_t finger, uint64_t now)
+ 		touch_feel.strokes++;
+ 		touch_feel.lift_sum += ms;
+ 		touch_feel.lift_longest = ms > touch_feel.lift_longest ? ms : touch_feel.lift_longest;
++		if (touch_feel.strokes % 8 == 0 && (dropped_motion != reported_motion ||
++		    dropped_press != reported_press)) {
++			hakios_tl("input: the queue was full: %u motions and %u presses dropped\n",
++			    dropped_motion, dropped_press);
++			reported_motion = dropped_motion;
++			reported_press = dropped_press;
++		}
+ 		if (touch_feel.strokes % 8 == 0) {
+ 			printf("touch: %u strokes: first move after %u ms on average, %u at most; %u moves, %u of them over 13 ms apart, %u at most; "
+ 			    "the lift %u ms after the last move on average, %u at most\n", touch_feel.strokes,
+@@ -166,7 +179,23 @@ touch_post(uint32_t type, uint32_t finger, uint32_t x, uint32_t y, bool from_dri
+ 
+ 	lck_mtx_lock(&touch_lock);
+ 	if (touch_tail - touch_head == TOUCH_QUEUE) {
+-		touch_head++;                   /* nobody reads: drop the oldest */
++		/*
++		 * Full, so something has to go. A motion is replaceable: the next one carries the
++		 * finger further anyway. A DOWN or an UP is not: without the DOWN the reader thinks
++		 * the whole stroke is a stray motion and drops it too, which is how a tap dies.
++		 */
++		if (type == HAKIOS_TOUCH_MOVE) {
++			dropped_motion++;
++			lck_mtx_unlock(&touch_lock);
++			return;
++		}
++		while (touch_queue[touch_head % TOUCH_QUEUE].type == HAKIOS_TOUCH_MOVE &&
++		    touch_tail - touch_head > 1) {
++			touch_head++;          /* make room out of an older motion */
++			dropped_motion++;
++		}
++		touch_head++;                  /* a row of nothing but presses: drop the eldest */
++		dropped_press++;
+ 	}
+ 	t = &touch_queue[touch_tail++ % TOUCH_QUEUE];
+ 	t->time = mach_absolute_time();
+@@ -199,6 +228,8 @@ hakios_touch_post(uint32_t type, uint32_t finger, uint32_t x, uint32_t y)
+ static int
+ touch_open(__unused dev_t dev, __unused int flags, __unused int devtype, __unused struct proc *p)
+ {
++	hakios_tl("ODIN input probe: touch device opened\n");
++	hakios_fts_open();
+ 	return 0;
+ }
+ 
+@@ -275,15 +306,19 @@ static const struct cdevsw touch_cdevsw = {
+ void
+ hakios_input_init(void)
+ {
++	hakios_tl("ODIN input probe: entered\n");
+ 	int major = cdevsw_add(-1, &touch_cdevsw);
+ 
+ 	if (major < 0 || devfs_make_node(makedev(major, 0), DEVFS_CHAR, UID_ROOT, GID_WHEEL, 0666, "hakios-touch") == NULL) {
+-		printf("hakios-touch: cannot create the device\n");
++		hakios_tl("hakios-touch: cannot create the device\n");
+ 	}
+ 	exit_call = thread_call_allocate(exit_hold_elapsed, NULL);
+ 	hakios_cpufreq_init();
+ 	hakios_virtio_input_init();
+ 	hakios_goodix_init();
++	hakios_tl("ODIN input probe: before fts\n");
++	hakios_fts_init();
++	hakios_tl("ODIN input probe: after fts\n");
+ 	hakios_buttons_init();
+ 	hakios_battery_init();
+ 	hakios_ufs_init();
+diff --git a/drivers/map b/drivers/map
+index a291d3b2c0e414db59bab143ca9fe9983988b82f..59acff0eab5f30ebde0585433aa0ff9de06ad410 100644
+--- a/drivers/map
++++ b/drivers/map
+@@ -8,6 +8,7 @@
+ #
+ # Subsystems: input storage gpu camera haptic audio power wifi bluetooth modem net core
+ 
++input    bsd/dev/hakios.fts.c
+ input    bsd/dev/hakios.goodix.c
+ input    bsd/dev/hakios.focaltech_fw.h
+ input    bsd/dev/hakios.input.c
+diff --git a/xnu/files/bsd/sys/hakios.input.h b/xnu/files/bsd/sys/hakios.input.h
+index bfb7d63b74339dcdbc24bb823246461b7169f52f..bcfdaf77d9b5a1bf9b7ebfe29f413259b4b743c8 100644
+--- a/xnu/files/bsd/sys/hakios.input.h
++++ b/xnu/files/bsd/sys/hakios.input.h
+@@ -40,7 +40,9 @@ struct hakios_touch {
+ void hakios_touch_post(uint32_t type, uint32_t finger, uint32_t x, uint32_t y);
+ void hakios_input_init(void);
+ void hakios_virtio_input_init(void);   /* boot-arg virtio_input=1: QEMU's virtio pointer and keyboard */
+-void hakios_goodix_init(void);         /* boot-arg touchscreen=1: the phone's Goodix or FocalTech touch screen */
++void hakios_goodix_init(void);
++void hakios_fts_init(void);
++void hakios_fts_open(void);            /* boot-arg touchscreen=1: the MIX 4 (odin) ST FingerTipS touch screen */
+ void hakios_buttons_init(void);        /* boot-arg buttons=1: the phone's power and volume keys */
+ void hakios_ufs_init(void);           /* ufs=2 to xnuloader: the phone's storage, read only, through the loader (ufs_shared_pa=) */
+ void hakios_ufs_report(const char *when); /* where reading the storage has spent its time so far */

@@ -1,0 +1,611 @@
+diff --git a/xnuloader/build.sh b/xnuloader/build.sh
+index d8e696a64cd7fd3063c11d66577667e8eec1e40a..92d1ae1f69f22838314806e2a87349e85134ac70 100755
+--- a/xnuloader/build.sh
++++ b/xnuloader/build.sh
+@@ -9,5 +9,5 @@ clang --target=aarch64-unknown-windows -ffreestanding -fno-builtin -fno-stack-pr
+   -mgeneral-regs-only -O1 -Wall -Wextra -Wno-unused-parameter -c loader.c -o loader.obj
+ # /base: UEFI loads an image at its preferred address when that is free. The PE default (0x140000000)
+ # is in the middle of the phone's largest block of RAM, which XNU needs in one piece.
+-lld-link /subsystem:efi_application /entry:efi_main /nodefaultlib /base:0xA1000000 /out:loader.efi loader.obj
++lld-link /Brepro /subsystem:efi_application /entry:efi_main /nodefaultlib /base:0xA1000000 /out:loader.efi loader.obj
+ ls -la loader.efi
+diff --git a/xnuloader/loader.c b/xnuloader/loader.c
+index 422f9d39f5d5afc5eb4fe727dc1412c811efc99c..275f9a264ae4fbf3eea2faef645ea80f9484cb2a 100644
+--- a/xnuloader/loader.c
++++ b/xnuloader/loader.c
+@@ -31,7 +31,9 @@ struct payload_entry { char name[16]; uint32_t size; uint32_t reserved; };
+  * number of kernel runs (nothing writes to it: the root is read-only).
+  */
+ #define RESIDENT_RD_OFFSET  0x08000000ULL
+-#define RESIDENT_RD_RESERVE 0x30000000ULL         /* RAM that must remain for the kernel itself */
++/* odin bring-up: the plain (uncompressed) root image is 5.4 GiB, which does not fit in a
++ * 6 GiB window next to 768 MiB of reserve; 256 MiB is what the kernel needs at boot. */
++#define RESIDENT_RD_RESERVE 0x10000000ULL         /* RAM that must remain for the kernel itself */
+ #define PAGE_SIZE_MAX       0x4000ULL
+ 
+ #define LOG_PARTITION       u"logdump"
+@@ -303,7 +305,7 @@ find_log_partition(void)
+  * fetches over USB (fastboot get_staged).
+  */
+ /* aligned for any firmware's block I/O: U-Boot's wants a buffer aligned to the block size (media->io_align) */
+-static char out_buf[2 * 1024 * 1024] __attribute__((aligned(0x2000)));
++static char out_buf[6 * 1024 * 1024] __attribute__((aligned(0x2000)));
+ /* the storage's reads for the kernel land here (block_poll), and nothing else may be put in it */
+ #define BLOCK_BUFFER_SIZE  (4u << 20)
+ static uint8_t block_buffer[BLOCK_BUFFER_SIZE] __attribute__((aligned(0x2000)));
+@@ -588,14 +590,31 @@ static const struct platform platform_redwood = {
+ 	.small_cores = 0x0f,
+ };
+ 
++/*
++ * Xiaomi MIX 4 (odin), SM8350. Same lahaina layout as redwood: GICv3 at
++ * 0x17A00000/0x17A60000, no usable PL011 (ttyMSM0 is a GENI UART), 8 cores
++ * numbered 0-3 (A55) and 4-7 (A78/X1). The ABL framebuffer is at 0xEA600000
++ * instead of redwood's 0xE1000000, so the GOP's base tells them apart.
++ */
++static const struct platform platform_odin = {
++	.name = "odin", .io_base = 0x00400000, .io_size = 0x3FC00000,
++	.gic_dist = 0x17A00000, .gic_redist = 0x17A60000, .uart = 0, .log_other_cpu = 1,
++	.cores = 8, .core_shift = 8,
++	.small_cores = 0x0f,
++};
++
+ /* ------------------------------------------------------------------------ */
+ 
++static void odin_hard_reset(void);
++static int64_t psci_call(uint64_t function, uint64_t a1, uint64_t a2, uint64_t a3);
++static uint64_t smc_call(uint64_t id, uint64_t a1, uint64_t a2, uint64_t *r1, uint64_t *r2);
++
+ static void
+ reboot(void)
+ {
+ 	hc_take_back("before the reset");
+ 	flush_log();
+-	ST->rt->reset_system(0 /* EfiResetCold */, 0, 0, NULL);
++	odin_hard_reset();
+ 	for (;;) {
+ 	}
+ }
+@@ -783,6 +802,7 @@ jump_to_kernel(uint64_t entry, uint64_t boot_args_pa)
+ /* 0 and switches its own core off.                                         */
+ 
+ #define PSCI_CPU_OFF       0x84000002u
++#define PSCI_SYSTEM_RESET  0x84000009u
+ #define PSCI_CPU_ON        0xC4000003u
+ #define PSCI_AFFINITY_INFO 0xC4000004u      /* (MPIDR, 0): 0 = that core is on, 1 = off, 2 = being started */
+ #define PSCI_NOT_SUPPORTED (-1)
+@@ -884,6 +904,7 @@ __asm__ (
+         );
+ 
+ static uint64_t smc_call(uint64_t id, uint64_t a1, uint64_t a2, uint64_t *r1, uint64_t *r2);
++static void odin_hard_reset(void);
+ static uint64_t smc_x3;
+ static const struct platform *PLAT;
+ static void clean_dcache(uint64_t start, uint64_t end);
+@@ -971,6 +992,10 @@ static uint64_t sound_len;
+ #define OTHER_CPU_HUNG          1001    /* ... the kernel stopped giving signs of life */
+ #define START_SECONDS           5
+ #define SILENCE_SECONDS         50
++
++/* odin_watchdog: see patch-loader-watchdog.sh -- not redwood, so wdt_arm() does nothing and a
++ * kernel that is alive but parked (launchd waiting on a boot task) is never called hung. */
++#define MAX_WATCH_SECONDS       600
+ #define NOTE_SECONDS            24      /* how long the kernel's progress is written down as it happens */
+ 
+ static void wdt_pet(void);
+@@ -1187,6 +1212,251 @@ static const struct {
+ 
+ static uint8_t ufs_buffer[1024 * 1024] __attribute__((aligned(4096)));
+ 
++/*
++ * odin bring-up: the Darwin user space is 2.4 GB, which neither a payload (64 MB) nor the
++ * loader's USB commands carry yet. It sits in the tail of a GPT partition instead -- free
++ * space in userdata -- and is read here through UEFI's own UFS BlockIo, straight into the
++ * place "oem ramdisk" would have put it. Only read_blocks is called.
++ */
++static efi_block_io *
++find_partition_named(const char16 *want, uint64_t *size_out)
++{
++	static const efi_guid part_guid = EFI_PARTITION_INFO_GUID;
++	static const efi_guid blk_guid = EFI_BLOCK_IO_GUID;
++	efi_handle *handles;
++	uint64_t count;
++
++	if (EFI_ERROR(BS->locate_handle_buffer(ByProtocol, &part_guid, NULL, &count, &handles))) {
++		return NULL;
++	}
++	for (uint64_t i = 0; i < count; i++) {
++		efi_partition_info *info;
++		efi_block_io *bio;
++		int match = 1;
++
++		if (EFI_ERROR(BS->handle_protocol(handles[i], &part_guid, (void **)&info)) || info->type != 2) {
++			continue;
++		}
++		for (unsigned k = 0; k < 36; k++) {
++			if (info->name[k] != want[k]) {
++				match = 0;
++				break;
++			}
++			if (want[k] == 0) {
++				break;
++			}
++		}
++		if (match && !EFI_ERROR(BS->handle_protocol(handles[i], &blk_guid, (void **)&bio))) {
++			if (size_out != NULL) {
++				*size_out = (bio->media->last_block + 1) * bio->media->block_size;
++			}
++			BS->free_pool(handles);
++			return bio;
++		}
++	}
++	BS->free_pool(handles);
++	return NULL;
++}
++
++
++/* Read the test system from a USB FAT volume, without touching Android's internal storage. */
++static efi_file *
++open_usb_system_file(void)
++{
++	static const efi_guid fs_guid = EFI_SIMPLE_FILE_SYSTEM_GUID, dp_guid = EFI_DEVICE_PATH_GUID;
++	static const char16 filename[] = u"\\system-gl.apfs";
++	efi_handle *handles;
++	uint64_t count;
++	efi_file *file = NULL;
++
++	if (EFI_ERROR(BS->locate_handle_buffer(ByProtocol, &fs_guid, NULL, &count, &handles))) {
++		return NULL;
++	}
++	for (uint64_t i = 0; i < count && file == NULL; i++) {
++		const efi_device_path *path;
++		efi_simple_fs *fs;
++		efi_file *root;
++		int usb = 0;
++
++		if (EFI_ERROR(BS->handle_protocol(handles[i], &dp_guid, (void **)&path)) || path == NULL) {
++			continue;
++		}
++		for (unsigned n = 0; n < 64 && path->type != 0x7f; n++) {
++			unsigned len = path->length[0] | (unsigned)path->length[1] << 8;
++			if (len < sizeof(*path)) {
++				break;
++			}
++			if (path->type == 3 && path->subtype == 5 && len == 6) { /* USB messaging device path */
++				usb = 1;
++				break;
++			}
++			path = (const void *)((const uint8_t *)path + len);
++		}
++		if (!usb || EFI_ERROR(BS->handle_protocol(handles[i], &fs_guid, (void **)&fs)) || fs == NULL ||
++		    EFI_ERROR(fs->open_volume(fs, &root)) || root == NULL) {
++			continue;
++		}
++		if (EFI_ERROR(root->open(root, &file, filename, EFI_FILE_MODE_READ, 0))) {
++			file = NULL;
++		}
++		root->close(root);
++	}
++	BS->free_pool(handles);
++	return file;
++}
++
++static uint64_t
++resident_from_usb_file(uint64_t dest, uint64_t size, uint64_t expected_fnv)
++{
++	static const efi_guid info_guid = EFI_FILE_INFO_GUID;
++	uint8_t info[512] __attribute__((aligned(8)));
++	uint64_t info_size = sizeof(info);
++	uint64_t hash = 0xcbf29ce484222325ULL, done = 0;
++	efi_file *file = NULL;
++
++	print("residentdisk: waiting up to 30 s for system-gl.apfs on a USB FAT volume\n");
++	flush_log();
++	for (unsigned attempts = 0; attempts <= 30; attempts++) {
++		file = open_usb_system_file();
++		if (file != NULL || attempts == 30) {
++			break;
++		}
++		if (wdt_armed) {
++			wdt_pet();
++		}
++		BS->stall(1000000);
++	}
++	if (file == NULL) {
++		print("residentdisk: USB system file was not found\n");
++		return 0;
++	}
++	if (EFI_ERROR(file->get_info(file, &info_guid, &info_size, info)) ||
++	    info_size < EFI_FILE_INFO_FILE_SIZE_OFFSET + sizeof(uint64_t) ||
++	    *(const uint64_t *)(info + EFI_FILE_INFO_FILE_SIZE_OFFSET) != size) {
++		print("residentdisk: USB system file has the wrong size\n");
++		goto close;
++	}
++	print("residentdisk: reading USB system file (%x bytes)\n", size);
++	while (done < size) {
++		uint64_t want = size - done < sizeof(ufs_buffer) ? size - done : sizeof(ufs_buffer);
++		uint64_t got = want;
++		if (EFI_ERROR(file->read(file, &got, ufs_buffer)) || got != want) {
++			print("residentdisk: USB read failed at %x bytes\n", done);
++			goto close;
++		}
++		memcpy((void *)(uintptr_t)(dest + done), ufs_buffer, got);
++		for (uint64_t i = 0; i < got; i++) {
++			hash = (hash ^ ufs_buffer[i]) * 0x100000001b3ULL;
++		}
++		flush_dcache(dest + done, dest + done + got);
++		done += got;
++		if (wdt_armed) {
++			wdt_pet();
++		}
++		if ((done & ((64ULL << 20) - 1)) == 0) {
++			print("residentdisk: %x of %x USB bytes\n", done, size);
++			flush_log();
++		}
++	}
++	print("residentdisk: USB fnv %lx (%x bytes)\n", hash, done);
++close:
++	file->close(file);
++	return done == size && hash == expected_fnv ? size : 0;
++}
++
++static uint64_t parse_number(const char *c, unsigned base); /* defined further down */
++
++static uint64_t
++resident_from_disk(const char *spec, uint64_t dest, uint64_t room)
++{
++	char name[37];
++	char16 want[37];
++	const char *c = spec;
++	uint64_t off, size, bs, lba, done = 0, chunk, started, part_bytes = 0;
++	uint64_t fnv = 0xcbf29ce484222325ULL;
++	efi_block_io *bio;
++	unsigned n = 0;
++
++	while (*c != 0 && *c != ':' && n + 1 < sizeof(name)) {
++		name[n++] = *c++;
++	}
++	name[n] = 0;
++	if (*c != ':') {
++		print("residentdisk: no partition in \"%s\"\n", spec);
++		return 0;
++	}
++	c++;
++	off = parse_number(*c == '0' && c[1] == 'x' ? c + 2 : c, 16);
++	while (*c != 0 && *c != ':') {
++		c++;
++	}
++	if (*c != ':') {
++		print("residentdisk: no size in \"%s\"\n", spec);
++		return 0;
++	}
++	c++;
++	size = parse_number(*c == '0' && c[1] == 'x' ? c + 2 : c, 16);
++	if (size == 0 || size > room) {
++		print("residentdisk: %x bytes does not fit above the resident address (%x)\n", size, room);
++		return 0;
++	}
++	if (str_eq(name, "usb-file")) {
++		return resident_from_usb_file(dest, size, off);
++	}
++	for (unsigned i = 0; i < sizeof(name); i++) {
++		want[i] = (char16)(uint8_t)name[i];
++	}
++	bio = find_partition_named(want, &part_bytes);
++	if (bio == NULL) {
++		print("residentdisk: no partition called \"%s\"\n", name);
++		return 0;
++	}
++	bs = bio->media->block_size;
++	if (bs == 0 || bs > sizeof(ufs_buffer) || (off % bs) != 0) {
++		print("residentdisk: %s: block size %x, offset %x\n", name, bs, off);
++		return 0;
++	}
++	if (part_bytes < off + size) {
++		print("residentdisk: %s is %x bytes; %x+%x does not fit\n", name, part_bytes, off, size);
++		return 0;
++	}
++	lba = off / bs;
++	chunk = sizeof(ufs_buffer) / bs * bs;
++	started = READ_SYSREG(CNTVCT_EL0);
++	print("residentdisk: %s at %x, %x bytes, into %x\n", name, off, size, dest);
++	while (done < size) {
++		uint64_t want_len = size - done < chunk ? (size - done + bs - 1) / bs * bs : chunk;
++		/* The UFS controller on this SoC cannot DMA above 4 GiB, and the window the kernel is
++		 * loaded into lives in high memory, so read into the low bounce buffer and copy up. */
++		efi_status s = bio->read_blocks(bio, bio->media->media_id, lba, want_len, (void *)ufs_buffer);
++
++		if (EFI_ERROR(s)) {
++			print("residentdisk: read at block %x failed: %x\n", lba, (uint64_t)s);
++			return 0;
++		}
++		for (uint64_t i = 0; i < want_len; i += 8) {
++			uint64_t w = *(volatile uint64_t *)&ufs_buffer[i];
++			*(volatile uint64_t *)(uintptr_t)(dest + done + i) = w;
++			for (unsigned b = 0; b < 8; b++) {
++				fnv = (fnv ^ ((w >> (b * 8)) & 0xFF)) * 0x100000001b3ULL;
++			}
++		}
++		flush_dcache(dest + done, dest + done + want_len);
++		done += want_len;
++		lba += want_len / bs;
++		if (wdt_armed) {
++			wdt_pet();
++		}
++		if ((done & ((64ULL << 20) - 1)) == 0) {
++			print("residentdisk: %x of %x bytes\n", done, size);
++			flush_log();
++		}
++	}
++	print("residentdisk: read in %d ms\n", (READ_SYSREG(CNTVCT_EL0) - started) * 1000 / READ_SYSREG(CNTFRQ_EL0));
++	print("residentdisk: fnv %lx (%x bytes)\n", fnv, size);
++	return size;
++}
++
+ static uint64_t
+ ufs_fnv(uint64_t h, const uint8_t *p, uint64_t n)
+ {
+@@ -2317,7 +2587,7 @@ static int64_t
+ run_on_other_cpu(uint64_t mpidr, uint64_t entry, uint64_t boot_args_pa, const struct kernel_live *live, uint64_t slide,
+     uint64_t budget)
+ {
+-	uint64_t daif = 0, group1 = 0, started, last_pet, last_battery, last_beat_at, last_beat = 0, noted = 0;
++	uint64_t daif = 0, group1 = 0, started, last_pet, last_battery, last_beat_at, last_beat = 0, noted = 0, last_dump = 0;
+ 	int64_t status;
+ 	int arrived = 0, watching_only = 0;
+ 
+@@ -2412,6 +2682,27 @@ run_on_other_cpu(uint64_t mpidr, uint64_t entry, uint64_t boot_args_pa, const st
+ 				status = OTHER_CPU_HUNG;
+ 			}
+ 		}
++
++		/* odin snapshot: drop the kernel log to storage every 30 s, so a run that never
++		 * comes back still leaves what it was doing behind. */
++		if (live != NULL && seconds_since(started) >= last_dump + 30) {
++			uint32_t snapshot_len;
++
++			last_dump = seconds_since(started);
++			snapshot_len = *(volatile uint32_t *)(live->log_len + slide);
++			if (snapshot_len > 0 && snapshot_len <= live->log_head + live->log_ring) {
++				write_logs((const char *)(live->log + slide), snapshot_len);
++				print("%d s: log snapshot, %d bytes\n", (uint64_t)last_dump, (uint64_t)snapshot_len);
++			}
++		}
++
++		/* odin_watchdog: a run that has not come back after MAX_WATCH_SECONDS is over:
++		 * leave it through the hung path, which writes the log and cold-resets. */
++		if (seconds_since(started) >= MAX_WATCH_SECONDS) {
++			print("%d s: the kernel has not come back; taking its log and resetting\n",
++			    (uint64_t)MAX_WATCH_SECONDS);
++			status = OTHER_CPU_HUNG;
++		}
+ 		if (block_enabled) {
+ 			block_poll();
+ 		}
+@@ -2515,6 +2806,25 @@ wdt_arm(void)
+ 	wdt_armed = (r_pet == 0);
+ }
+ 
++/*
++ * Reset the machine through PSCI.  The UEFI RuntimeService is not usable once
++ * the kernel has run: logdump41 showed the exception handler being entered 28
++ * times in a row, each time writing the log again, and the machine never
++ * rebooted.  PSCI SYSTEM_RESET is a plain SMC/HVC and always works.
++ */
++static void
++odin_hard_reset(void)
++{
++	for (;;) {
++		print("odin: hard reset: PSCI SYSTEM_RESET\n");
++		psci_call(PSCI_SYSTEM_RESET, 0, 0, 0);
++		print("odin: hard reset: PSCI did not take; SMC SYSTEM_RESET\n");
++		smc_call(PSCI_SYSTEM_RESET, 0, 0, NULL, NULL);
++		print("odin: hard reset: SMC did not take; UEFI ResetSystem\n");
++		ST->rt->reset_system(0 /* EfiResetCold */, 0, 0, NULL);
++	}
++}
++
+ /* ------------------------------------------------------------------------ */
+ /* UEFI exception hook: put the fault into the log instead of on the screen  */
+ 
+@@ -2528,7 +2838,7 @@ exception_handler(int64_t type, uint64_t *ctx)
+ 	print("loader image base %x (elr offset %x)\n", (uint64_t)(uintptr_t)&__ImageBase,
+ 	    ctx[EXC_CTX_ELR] - (uint64_t)(uintptr_t)&__ImageBase);
+ 	flush_log();
+-	ST->rt->reset_system(0 /* EfiResetCold */, 0, 0, NULL);
++	odin_hard_reset();
+ 	for (;;) {
+ 	}
+ }
+@@ -2565,6 +2875,7 @@ struct payload_info {
+ 	uint64_t resident_rd;           /* size of a root image the host put at the resident address */
+ 	const uint8_t *resident;        /* ... or one the payload carries, which the loader puts there itself */
+ 	uint32_t resident_size;
++	const char *resident_disk;      /* odin: "<partition>:<offset>:<size>" of a root image on the phone's own storage */
+ 	const char *kernel_version;     /* kernel.ver: the version of the kernel in this payload (tools/kernel-version.py) */
+ 	int usb_mode;
+ };
+@@ -2640,6 +2951,8 @@ parse_payload(struct payload_info *pi, int verbose)
+ 			pi->resident_size = e->size;
+ 		} else if (str_eq(e->name, "rdres")) {
+ 			pi->resident_rd = parse_number(text, 16); /* e.g. loaded there by QEMU; see RESIDENT_RD_OFFSET */
++		} else if (str_eq(e->name, "residentdisk")) {
++			pi->resident_disk = text;                 /* odin: a big root image the loader reads from the phone */
+ 		} else if (str_eq(e->name, "kernel.ver")) {
+ 			pi->kernel_version = text;                /* printed under the banner; the kernel gets it as hakios_kver */
+ 		} else if (str_eq(e->name, "checkpoint")) {
+@@ -2904,6 +3217,8 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
+ 	if (!choose_window(&pi)) {
+ 		return 0;
+ 	}
++	print("window: base %x size %x\n", win_base, win_size);
++	flush_log();
+ 
+ 	uint64_t phys_base = win_base;
+ 	uint64_t slide = phys_base - KERNEL_VIRT_BASE; /* pa = va + slide */
+@@ -2941,6 +3256,21 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
+ 		resident_rd_size = pi.resident_size;
+ 		print("resident image from the payload: %x bytes\n", (uint64_t)pi.resident_size);
+ 	}
++	/*
++	 * odin bring-up: a root image too large for the payload, read from the phone's own storage.
++	 * Same place and the same bookkeeping as "oem ramdisk" (it becomes /dev/md0).
++	 */
++	if (pi.resident_disk != NULL) {
++		uint64_t got = resident_from_disk(pi.resident_disk, phys_base + RESIDENT_RD_OFFSET,
++		    win_size - RESIDENT_RD_OFFSET - RESIDENT_RD_RESERVE);
++
++		if (got == 0) {
++			return 0;
++		}
++		resident_rd_size = got;
++		print("residentdisk: ready, %x bytes at %x\n", got, phys_base + RESIDENT_RD_OFFSET);
++		flush_log();
++	}
+ 	if (resident_rd_size != 0) {
+ 		uint64_t res_pa = phys_base + RESIDENT_RD_OFFSET;
+ 		uint64_t res_size = (resident_rd_size + PAGE_SIZE_MAX - 1) & ~(PAGE_SIZE_MAX - 1);
+@@ -2964,7 +3294,13 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
+ 	uint64_t ba_pa = dt_pa + dt_max;
+ 	uint64_t top = ba_pa + PAGE_SIZE_MAX;
+ 
+-	if (win_size < top - phys_base + 0x4000000ULL) {
++	/*
++	 * odin bring-up: the 64 MB of slack this used to insist on is more than our
++	 * first attempt could offer (the firmware's DXE heap leaves 128 MB free, and
++	 * the kernel's static region already covers 68 MB of it). 32 MB of RAM above
++	 * topOfKernelData is enough for the kernel to start and say why it stops.
++	 */
++	if (win_size < top - phys_base + 0x2000000ULL) {
+ 		print("not enough contiguous RAM\n");
+ 		return 0;
+ 	}
+@@ -3507,7 +3843,26 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
+ 				print("THE KERNEL HUNG on core %x: no sign of life for %d seconds; its log follows\n", kernel_mpidr,
+ 				    (uint64_t)SILENCE_SECONDS);
+ 				set_result("hung", loader_ctx[CTX_LOG_LEN], 0);
+-				write_logs((const char *)loader_ctx[CTX_LOG_PA], loader_ctx[CTX_LOG_LEN]);
++				/* odin_watchdog: loader_ctx holds the log only when the kernel returned;
++				 * the live mailbox is where a hung kernel's log really is. */
++				uint32_t hung_len = 0;
++				if (kernel_live != NULL) {
++					hung_len = *(volatile uint32_t *)(kernel_live->log_len + slide);
++					if (hung_len > kernel_live->log_head + kernel_live->log_ring) {
++						hung_len = 0;
++					}
++				}
++				if (hung_len > 0) {
++					write_logs((const char *)(kernel_live->log + slide), hung_len);
++				} else {
++					write_logs((const char *)loader_ctx[CTX_LOG_PA], loader_ctx[CTX_LOG_LEN]);
++				}
++				/*
++				 * reset_after_hung: the hung core still belongs to the kernel, so returning into
++				 * firmware leaves a dark phone until a human holds the power button. A cold reset
++				 * brings Android back by itself and the log in logdump stays readable.
++				 */
++				odin_hard_reset();
+ 				return 1;
+ 			} else if (status != 0) {
+ 				/* the kernel was told it would be on that core (return path, device tree): no second try */
+@@ -3661,12 +4016,16 @@ usb_start(void)
+ 	void *event;
+ 
+ 	/* Ask the platform to bring the controller up in peripheral mode (as the stock fastboot does). */
+-	if (!EFI_ERROR(BS->create_event_ex(0x200 /* EVT_NOTIFY_SIGNAL */, 8 /* TPL_CALLBACK */, usb_dummy_notify, NULL,
+-	    &init_guid, &event))) {
+-		BS->signal_event(event);
++	efi_status ev = BS->create_event_ex(0x200 /* EVT_NOTIFY_SIGNAL */, 8 /* TPL_CALLBACK */, usb_dummy_notify, NULL,
++	    &init_guid, &event);
++	print("usb: init event %x\n", ev);
++	if (!EFI_ERROR(ev)) {
++		print("usb: signal %x\n", BS->signal_event(event));
+ 		BS->close_event(event);
+ 	}
+-	if (EFI_ERROR(BS->locate_protocol(&usb_guid, NULL, (void **)&USB))) {
++	efi_status ls = BS->locate_protocol(&usb_guid, NULL, (void **)&USB);
++	print("usb: device protocol %x\n", ls);
++	if (EFI_ERROR(ls)) {
+ 		print("usb: device protocol not found\n");
+ 		return 0;
+ 	}
+@@ -3679,6 +4038,7 @@ usb_start(void)
+ 	set.string_count = 5;
+ 	set.strings = strings;
+ 	efi_status s = USB->start_ex(&set);
++	print("usb: start_ex %x\n", s);
+ 	if (EFI_ERROR(s)) {
+ 		print("usb: start failed %x\n", s);
+ 		return 0;
+@@ -3998,7 +4358,7 @@ fb_command(char *cmd)
+ 		} else if (starts_with(cmd, "reboot") || starts_with(cmd, "oem reboot")) {
+ 			fb_reply("OKAY", "");
+ 			BS->stall(200000);
+-			ST->rt->reset_system(0 /* EfiResetCold */, 0, 0, NULL);
++			odin_hard_reset();
+ 		} else {
+ 			fb_reply("FAIL", "unknown command");
+ 		}
+@@ -4345,20 +4705,39 @@ efi_main(efi_handle image, efi_system_table *st)
+ 		SCREEN.stride = GOP->mode->info->pixels_per_scanline * 4;
+ 		if (SCREEN.base == 0xE1000000ULL) {
+ 			PLAT = &platform_redwood;
++		} else if (SCREEN.base == 0xEA600000ULL) {
++			/* The Xiaomi MIX 4 keeps the framebuffer the bootloader left at 0xEA600000. */
++			PLAT = &platform_odin;
+ 		} else {
+ 			ramfb_phone_screen();
+ 		}
+ 		print("display %d x %d at %x\n", (uint64_t)SCREEN.width, (uint64_t)SCREEN.height, SCREEN.base);
+ 	}
+ 	print("platform %s\n", PLAT->name);
++	flush_log();
+ 
+ 	install_exception_hook();
+ 	wdt_arm();
+ 
+ 	int have_payload = parse_payload(&pi, 0);
+-	if (have_payload && pi.usb_mode && usb_start()) {
++	if (have_payload && pi.usb_mode) {
++		int usb_ok = usb_start();
++
++		if (usb_ok) {
++			flush_log();
++			usb_command_loop();
++		}
++		/*
++		 * odin bring-up: the phone does not enumerate on the host, and the
++		 * reset path faults before it can take the log anywhere.  Keep the
++		 * log on the phone instead and stop: the host reads logdump (sda24)
++		 * after the next power cycle.  (Stock HakiOS would run the kernel.)
++		 */
++		print("usb: gave up, the log stays in logdump\n");
+ 		flush_log();
+-		usb_command_loop();
++		for (;;) {
++			__asm__ __volatile__ ("" ::: "memory");
++		}
+ 	}
+ 
+ 	/* One-shot mode: run the kernel that came with the image, then reset. */
+diff --git a/xnuloader/mkpayload.py b/xnuloader/mkpayload.py
+index 3709a4d537b34245a368ff83d4aebf0626a73eee..69cff726724aa05b5d57cb555f870b80193d65aa 100755
+--- a/xnuloader/mkpayload.py
++++ b/xnuloader/mkpayload.py
+@@ -18,6 +18,7 @@ ap.add_argument('--usb', action='store_true', help='make the loader stay residen
+ ap.add_argument('--rdres', default='', help='hex size of a root image already placed at the resident address (QEMU)')
+ # (a resident image the loader places itself: give it as an item, resident=FILE -- a boot with no host, from the phone's boot partition)
+ ap.add_argument('--checkpoint', default='', help='kernel checkpoint to stop at; 999 = loader self test')
++ap.add_argument('--residentdisk', default='', help='odin: <partition>:<offset>:<size> of a root image on the phone storage, read by the loader')
+ ap.add_argument('--kernel-version', default='',
+                 help='the kernel.ver the loader prints under its banner (default: tools/kernel-version.py)')
+ ap.add_argument('--no-version', action='store_true', help='no kernel.ver entry')
+@@ -42,6 +43,8 @@ if args.usb:
+     add('usb', b'1\0')
+ if args.checkpoint:
+     add('checkpoint', args.checkpoint.encode() + b'\0')
++if args.residentdisk:
++    add('residentdisk', args.residentdisk.encode() + b'\0')
+ # The version of the kernel in this payload, which the loader prints as "kernel.ver=" under its banner and
+ # hands to the kernel as the boot-arg hakios_kver. A loader that does not know the entry skips it.
+ if not args.no_version:

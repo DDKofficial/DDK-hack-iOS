@@ -1,0 +1,17 @@
+*.apfs
+*.ipsw
+*.img
+*.simg
+*.bin
+*.fd
+*.efi
+*.dtb
+*.dylib
+*.pem
+*.key
+*.pfx
+.env
+*.log
+*.jpg
+*.jpeg
+__pycache__/

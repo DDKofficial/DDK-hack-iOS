@@ -1,0 +1,31 @@
+#
+# Boot Shim Configs
+#
+[boot_shim]
+requires_kernel_header = true
+
+#
+# UEFI FD Configs
+#
+# TODO(odin): check against odin's reserved-memory that 0x9FD00000+0x200000 is free.
+# It is venus's value, and haydn (same SoC) uses the same one.  Per odin's own device tree
+# (lahaina.dtsi, &reserved_memory) it IS free: the modem reservation is 0x8D000000 +
+# 0x10000000, so it ends at 0x9D000000, and the next reservation is at 0xD0000000.  Compare
+# with `adb shell cat /proc/iomem` before flashing: ABL may still place the FV somewhere else.
+#
+[uefi_fd]
+base = 0x9FD00000
+size = 0x200000
+
+#
+# Android Boot Image Kernel Configs
+#
+[boot_image_kernel]
+kernel_compression = "gzip"
+append_dtb         = true
+
+#
+# Android Boot Image Configs
+#
+[boot_image]
+header_version = 1

@@ -1,0 +1,70 @@
+# devices/odin/soc.args: the soc_* boot-arguments of the MIX 4 (SM8350 / lahaina), which the run
+# scripts add to the kernel's command line for the modem, the IPA and the radio's blocks.
+#
+# WHERE THESE COME FROM. Not from the phone yet: from Xiaomi's own kernel source for this phone,
+# the branch odin-r-oss of MiCode/Xiaomi_Kernel_OpenSource, files under
+# arch/arm/boot/dts/vendor/qcom/ (copies in the porting workspace's odin-facts/dts/). The device
+# tree there is the same one the phone boots with, so these are this phone's addresses, not
+# another SM8350 phone's. Still to be confirmed on the phone (docs/checks.md): the boot-args are
+# compared against the phone's own /sys/firmware/fdt by devices/odin/pull-soc.sh.
+#
+# tools/soc-only-changes.sh sends only the lines that differ from devices/redwood/soc.args, so a
+# line that matches the reference phone sends nothing.
+
+# --- the register blocks (qcom,ipa, qcom,ipcc, the AOSS mailbox, qcom,rpmh-rsc, apps-smmu)
+soc_ipa_base=0x1e00000
+#   lahaina.dtsi: ipa_hw: qcom,ipa@1e00000, reg <0x1e00000 0x84000> "ipa-base"
+#   (the reference phone's IPA is at 0x1e40000; this SoC's is at 0x1e00000).
+soc_gsi_base=0x1e04000
+#   the same node: reg <0x1e04000 0x23000> "gsi-base".
+soc_ipcc=0x408000
+#   lahaina.dtsi: ipcc_mproc: qcom,ipcc@408000, reg <0x408000 0x1000>.
+soc_aoss=0xc300000
+#   lahaina.dtsi: qmp_aop: qcom,qmp-aop@c300000, reg <0xc300000 0x400>.
+soc_rsc=0x18220000
+#   lahaina.dtsi: qcom,rpmh-rsc, reg <0x18200000 0x10000> <0x18210000 0x10000> <0x18220000 0x10000>
+#   named drv-0/drv-1/drv-2; this is the drv-2 block, the one the reference phone uses too.
+soc_apps_smmu=0x15000000
+#   msm-arm-smmu-lahaina.dtsi: apps_smmu: apps-smmu@15000000, reg <0x15000000 0x100000>.
+
+# --- the few addresses kept as values
+soc_smem=0x80900000
+#   lahaina.dtsi: smem_mem: smem_region@80900000, no-map, reg <0x80900000 0x200000>.
+soc_cmd_db=0x80860000
+#   lahaina.dtsi: cmd_db: reserved-memory@80860000 (qcom,cmd-db), reg <0x80860000 0x20000>.
+soc_mpss_mem=0x8d000000
+#   lahaina.dtsi: pil_modem_mem: modem_region@8d000000, no-map, reg <0x8d000000 0x10000000>.
+#   (the reference phone's modem sits at 0x8b800000; do not copy that.)
+modem_ipa_fw_at=0x8cd10000
+#   lahaina.dtsi: pil_ipa_gsi_mem: pil_ipa_gsi_region@8cd10000, reg <0x8cd10000 0xa000>,
+#   the memory-region of ipa_fws. The IPA firmware itself (pil_ipa_fw_mem) is at 0x8cd00000.
+soc_imem=0x14600000
+#   the 2 MB block that holds this SoC's internal memory: lahaina.dtsi's qcom,msm-imem@146bf000
+#   (0x146bf000 - 0x14600000 = 0xb f000, inside the block). Same value as the reference phone,
+#   listed here because it is this phone's number too.
+
+# --- the IPA's own numbers (from the device tree's iommus and qcom,pas-id / qcom,firmware-name)
+soc_ipa_stream=0x5c0
+#   lahaina.dtsi: ipa_smmu_ap: iommus = <&apps_smmu 0x5C0 0x0>.
+soc_ipa_stream_uc=0x5c2
+#   lahaina.dtsi: ipa_smmu_uc: iommus = <&apps_smmu 0x5C2 0x0>.
+#   (the reference phone uses 0x480 / 0x482: these two really do differ per SoC.)
+soc_pas_mpss=0x4
+#   lahaina.dtsi: the modem's remoteproc, qcom,pas-id = <4>.
+soc_pas_ipa=0xf
+#   lahaina.dtsi: qcom,ipa_fws, qcom,pas-id = <0xf>.
+soc_ipa_fw=ipa_fws
+#   lahaina.dtsi: qcom,ipa_fws, qcom,firmware-name = "ipa_fws" (the file is fw-modem/image/ipa_fws.mdt).
+#   The reference phone's is "yupik_ipa_fws". NOTE: this SoC's IPA is IPAv4.9
+#   (lahaina.dtsi: qcom,ipa-hw-ver = <19>, "IPA core version = IPAv4.9"), while the reference
+#   phone's is IPAv4.11 - the IPA driver's layout assumptions have to be checked before the modem
+#   milestone, not before the first boot.
+
+# --- left alone, because the kernel's built-in (reference-phone) values are believed to hold:
+#   soc_smem_lock=0x1f43000  the reference phone's. This SoC's lahaina.dtsi has
+#       tcsr_mutex_block: syscon@1f40000, reg <0x1f40000 0x20000>, and tcsr_mutex: hwlock is
+#       syscon <&tcsr_mutex_block 0 0x1000> - i.e. the lock registers start at 0x1f40000, where
+#       the reference phone has them at 0x1f43000. Set soc_smem_lock=0x1f40000 if the modem
+#       milestone reports a lock problem; it is not needed before then.
+#   soc_ipa_regs / soc_ipa_sram / soc_gsi_ee0  the modem driver's own names for the two blocks
+#       above; the reference phone does not pass them, so its defaults are used there.

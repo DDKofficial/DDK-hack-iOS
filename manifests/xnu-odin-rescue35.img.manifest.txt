@@ -1,0 +1,8 @@
+tag=rescue35
+image=/mnt/d/deep seekharness/work1/odin-build/xnu-odin-rescue35.img.img
+image_sha256=6f9dd0bf4fa521a8f4d1f55b8bb1f728e85183516c2179d8491b43ccac54d9dd
+kernel_sha256=7a1d43f8d2331e3c896e6e8d081acd357171c4c46fece18b4f72cd48b893fd39
+payload_sha256=f449e19d64cab9f4532ec58ed7d9f2fa452d563b531738a6850ab788e4346a3c
+ramdisk_sha256=59f9540f0745b68a9895a5daa7ec78c00cb9774b2d559fc7ac78a1cde2b4b9f1
+system_sha256=0a798bd5c7a6ce94ed736ee57faa4581ca0c13a9a5f405c02828fe54e72fc421
+cmdline=bootcpu=7 cpus=1 debug=0x8 rd=md0 hv_wdt_pet=1 touchscreen=1 adreno=21 adreno_keep=1 adreno_pause=0 touch_lat=1 gpu_exact=0 odinrun=rescue35

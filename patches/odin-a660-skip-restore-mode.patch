@@ -1,0 +1,8 @@
+--- a/src/gallium/drivers/freedreno/a6xx/fd6_emit.cc
++++ b/src/gallium/drivers/freedreno/a6xx/fd6_emit.cc
+@@ -1104,2 +1104,5 @@
++   /* A660 stalls on the restore stream's initial CP_SET_MODE(0). */
++   if (screen->gpu_id != 660) {
+    OUT_PKT7(ring, CP_SET_MODE, 1);
+    OUT_RING(ring, 0);
++   }

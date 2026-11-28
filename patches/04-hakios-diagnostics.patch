@@ -1,0 +1,44 @@
+diff --git a/userland/src/hello.c b/userland/src/hello.c
+index 79e3305822e3995a373be1bff86f4459acc4a185..c766e2c19011e81cf17024aeb1d064a0bd12a43f 100644
+--- a/userland/src/hello.c
++++ b/userland/src/hello.c
+@@ -134,6 +134,22 @@ start(void)
+ {
+ 	int fd = (int)syscall3(SYS_open, (long)"/dev/console", O_RDWR, 0);
+ 
++	/*
++	 * odin bring-up: on this port mockfs presents the ram disk as /sbin/launchd only, and the
++	 * /dev/console node can still be missing, so open() may fail. The kernel's
++	 * load_init_program() has already pointed fd 0, 1 and 2 at the console, so fall back to
++	 * fd 1 instead of writing to a negative descriptor: a silent exit here panics the kernel
++	 * with nothing at all to show for the run.
++	 */
++	if (fd < 0) {
++		fd = 1;
++	}
++
++	/* odin bring-up: say we are alive on every descriptor the kernel may have wired up, so that a
++	 * run with no output at all can be told apart from one whose /dev/console writes are lost. */
++	put(1, "odin: pid 1 reached start(), fd1 write test\n");
++	put(2, "odin: pid 1 fd2 write test\n");
++
+ 	put(fd, "\nHello from user space on Darwin!\n");
+ 	put(fd, "I am process ");
+ 	put_number(fd, syscall3(SYS_getpid, 0, 0, 0));
+@@ -177,8 +193,14 @@ start(void)
+ 		}
+ 	}
+ 
+-	/* Process 1 is not supposed to exit; doing so panics the kernel, which ends the test run. */
+-	syscall3(SYS_exit, 0, 0, 0);
++	/*
++	 * Process 1 is not supposed to exit; doing so panics the kernel, which ends the test run.
++	 *
++	 * odin bring-up: exit status 42 instead of 0, so the kernel's own "initproc failed to start
++	 * -- (signal 0, exit status 42)" line proves that THIS build of hello ran, even when nothing
++	 * it wrote to /dev/console reaches the loader's log (which is what we see on this port).
++	 */
++	syscall3(SYS_exit, 42, 0, 0);
+ 	for (;;) {
+ 	}
+ }

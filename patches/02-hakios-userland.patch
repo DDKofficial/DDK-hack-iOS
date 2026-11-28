@@ -1,0 +1,348 @@
+diff --git a/userland/build.sh b/userland/build.sh
+index c60412386c265c501fd9a0a9bace32eedcfedf7b..765f0ad77802e62faba2da2457c9da66d1e0d517 100755
+--- a/userland/build.sh
++++ b/userland/build.sh
+@@ -563,7 +563,7 @@ done
+ [ -d big ] && SYSTEM=1          # (the links point into it: it is made again with them)
+ # the image: zlib where it saves room (a small file whole in its attribute, as Apple keeps them); fw/
+ # as it is, which the kernel's drivers use where it lies in memory (drivers/storage/hakios.image.c)
+-python3 ../tools/apfs/mkapfs.py -z --plain fw -o root.apfs redwood=root | tail -1
++python3 ../tools/apfs/mkapfs.py --plain fw -o root.apfs redwood=root | tail -1
+ [ -z "$CHECK" ] || ../tools/apfs/check-image.sh root.apfs redwood=root
+ 
+ # --- the RAM part of a boot off the flash: FLASHBOOT=1 -> flashboot.apfs --------------------------------
+@@ -746,7 +746,7 @@ if [ -f $DARWIN/system.manifest ] && [ -f $CACHE/dyld_shared_cache_arm64 ] &&
+ 	done
+ 	# zlib where it saves room, as Apple keeps the root (a small file whole in its attribute): 5.4 GB of
+ 	# files in 2.5 GB, what fits into the phone's RAM beside Darwin
+-	python3 ../tools/apfs/mkapfs.py -z -o system.apfs System=sysroot,manifest=$DARWIN/system.manifest | tail -1
++	python3 ../tools/apfs/mkapfs.py -z --plain sbin --plain bin --plain usr -o system.apfs System=sysroot,manifest=$DARWIN/system.manifest | tail -1
+ 	[ -z "$CHECK" ] || ../tools/apfs/check-image.sh system.apfs System=sysroot,manifest=$DARWIN/system.manifest
+ 	rm -rf sysroot
+ fi
+diff --git a/userland/src/eagl.c b/userland/src/eagl.c
+index 3c359eeb8d00b9457aacb4d7d042ad136f935a99..f1de05aebc5f23f0f704d0e526a1dcaebb758885 100644
+--- a/userland/src/eagl.c
++++ b/userland/src/eagl.c
+@@ -75,6 +75,7 @@
+ #include <stdlib.h>
+ #include <string.h>
+ #include <sys/sysctl.h>
++#include <time.h>
+ #include <unistd.h>
+ 
+ #include "hakios.gl.h"
+@@ -3346,16 +3347,34 @@ static void
+ my_glFlush(void *context)
+ {
+ 	struct eagl *e = context;
+-	uint64_t began;
++	uint64_t began, ended, elapsed;
++	struct timespec cpu_began, cpu_ended;
++	bool have_cpu_time;
+ 
+ 	EAGL_ENTER(e, 0x2d8);
+ 	if (eagl_tracing) {
+ 		eagl_trace("glFlush()\n");
+ 	}
+ 	clear_now(e);
++	have_cpu_time = slow_calls_us != 0 && clock_gettime(CLOCK_THREAD_CPUTIME_ID, &cpu_began) == 0;
+ 	began = now_us();
+ 	glFlush();
+-	e->flushing += now_us() - began;
++	ended = now_us();
++	elapsed = ended - began;
++	e->flushing += elapsed;
++	if (slow_calls_us != 0 && elapsed >= slow_calls_us) {
++		/* Unlike the sampler, this also measures calls that spend their time off CPU. */
++		if (have_cpu_time && clock_gettime(CLOCK_THREAD_CPUTIME_ID, &cpu_ended) == 0) {
++			int64_t cpu_ns = (int64_t)(cpu_ended.tv_sec - cpu_began.tv_sec) * 1000000000 +
++			    cpu_ended.tv_nsec - cpu_began.tv_nsec;
++
++			say("hakios-flush: frame %u at %llu, wall %llu us, thread CPU %lld us\n",
++			    e->frames + 1, ended, elapsed, (long long)(cpu_ns / 1000));
++		} else {
++			say("hakios-flush: frame %u at %llu, wall %llu us, thread CPU unavailable\n",
++			    e->frames + 1, ended, elapsed);
++		}
++	}
+ 	frame_end(e, false);
+ 	EAGL_LEAVE(e, 0x2d8);
+ }
+diff --git a/userland/src/inject.c b/userland/src/inject.c
+index 217e8fae4ec0671fe05d7d49372fb00dd3d1ce9a..2cccab8bb0683f728afc292919057a4683f3d57e 100644
+--- a/userland/src/inject.c
++++ b/userland/src/inject.c
+@@ -777,6 +777,8 @@ make_service(IOHIDEventSystemClientRef client, const char *product, int page, in
+ 	CFDictionarySetValue(properties, CFSTR("DeviceUsage"), usage_number);
+ 	CFDictionarySetValue(properties, CFSTR("DeviceUsagePairs"), pairs);
+ 	CFDictionarySetValue(properties, CFSTR("Built-In"), kCFBooleanTrue);
++	CFDictionarySetValue(properties, CFSTR("BuiltIn"), kCFBooleanTrue);
++	CFDictionarySetValue(properties, CFSTR("Authenticated"), kCFBooleanTrue);
+ 	CFDictionarySetValue(properties, CFSTR("Transport"), CFSTR("SPI"));
+ 	CFDictionarySetValue(properties, CFSTR("Manufacturer"), CFSTR("redwood"));
+ 	CFDictionarySetValue(properties, CFSTR("Product"), name);
+@@ -793,6 +795,7 @@ make_service(IOHIDEventSystemClientRef client, const char *product, int page, in
+ 		if (service == NULL) {
+ 			break;
+ 		}
++		say("hakios: input: \"%s\" is %p, waiting for the event server to open it\n", product, (void *) service);
+ 		for (int tenths = 0; tenths < 20 && !made->opened; tenths++) {
+ 			usleep(100000);
+ 		}
+@@ -807,6 +810,22 @@ make_service(IOHIDEventSystemClientRef client, const char *product, int page, in
+ 	return service;
+ }
+ 
++static bool touch_latency;
++static mach_timebase_info_data_t timebase;
++
++/*
++ * IOHIDEvent timestamps are ticks of the platform clock, and so is the kernel's stamp: rescue2
++ * measured it, because iOS read the 403483 we gave it as 0.02101 seconds, which is 19.2 MHz, and
++ * the event itself was 403.46569 seconds in the past at that moment. Milliseconds here would make
++ * every touch an event from hundreds of seconds ago, and an event filter that is told an event is
++ * old has one decent answer: drop it. The value therefore travels as it arrived.
++ */
++static uint64_t
++hid_stamp(uint64_t absolute)
++{
++	return absolute;
++}
++
+ /* One frame of the touch screen: the hand, and under it every finger that is down or has just lifted. */
+ static void
+ send_touch(IOHIDServiceClientRef screen, const struct hakios_touch *t)
+@@ -816,7 +835,14 @@ send_touch(IOHIDServiceClientRef screen, const struct hakios_touch *t)
+ 	bool any = false;
+ 	unsigned f = t->finger;
+ 
++	if (touch_latency) {
++		say("hakios: input: touch %u finger %u at %.4f %.4f, %llu ms\n", t->type, t->finger, t->x / 65535.0,
++		    t->y / 65535.0, (unsigned long long) (t->time * timebase.numer / timebase.denom / 1000000ULL));
++	}
++
+ 	if (f >= MAX_FINGERS || (t->type != HAKIOS_TOUCH_DOWN && !fingers[f].touching)) {
++		say("hakios: input: dropped %u of finger %u: %s\n", t->type, t->finger,
++		    f >= MAX_FINGERS ? "no such finger" : "we did not know it was touching");
+ 		return;
+ 	}
+ 	fingers[f].touching = t->type != HAKIOS_TOUCH_UP;
+@@ -830,7 +856,7 @@ send_touch(IOHIDServiceClientRef screen, const struct hakios_touch *t)
+ 		any |= fingers[i].touching;
+ 	}
+ 
+-	hand = IOHIDEventCreateDigitizerEvent(NULL, t->time, DIGITIZER_HAND, 0, 0, change & ~DIGITIZER_RANGE, 0, fingers[f].x,
++	hand = IOHIDEventCreateDigitizerEvent(NULL, hid_stamp(t->time), DIGITIZER_HAND, 0, 0, change & ~DIGITIZER_RANGE, 0, fingers[f].x,
+ 	    fingers[f].y, 0, 0, 0, 0, any, any, 0);
+ 	IOHIDEventSetIntegerValue(hand, FIELD_DIGITIZER_DISPLAY_INTEGRATED, 1);
+ 	IOHIDEventSetIntegerValue(hand, FIELD_IS_BUILT_IN, 1);
+@@ -838,7 +864,7 @@ send_touch(IOHIDServiceClientRef screen, const struct hakios_touch *t)
+ 		if (!fingers[i].touching && i != f) {
+ 			continue;
+ 		}
+-		finger = IOHIDEventCreateDigitizerFingerEvent(NULL, t->time, i + 1, i + 2,
++		finger = IOHIDEventCreateDigitizerFingerEvent(NULL, hid_stamp(t->time), i + 1, i + 2,
+ 		    (i == f ? change : 0) | (fingers[i].edge ? DIGITIZER_FROM_EDGE_TIP : 0), fingers[i].x, fingers[i].y, 0,
+ 		    fingers[i].touching ? 1.0 : 0.0, 0, fingers[i].touching, fingers[i].touching, 0);
+ 		IOHIDEventSetIntegerValue(finger, FIELD_DIGITIZER_DISPLAY_INTEGRATED, 1);
+@@ -880,7 +906,7 @@ send_button(IOHIDServiceClientRef buttons, const struct hakios_touch *t)
+ 	if (t->finger == HAKIOS_BUTTON_LOCK) {
+ 		publish_lock_button(t->type == HAKIOS_BUTTON_DOWN);
+ 	}
+-	event = IOHIDEventCreateKeyboardEvent(NULL, t->time, HID_PAGE_CONSUMER, usage, t->type == HAKIOS_BUTTON_DOWN, 0);
++	event = IOHIDEventCreateKeyboardEvent(NULL, hid_stamp(t->time), HID_PAGE_CONSUMER, usage, t->type == HAKIOS_BUTTON_DOWN, 0);
+ 	IOHIDEventSetIntegerValue(event, FIELD_IS_BUILT_IN, 1);
+ 	IOHIDVirtualServiceClientDispatchEvent(buttons, event);
+ 	CFRelease(event);
+@@ -891,8 +917,6 @@ send_button(IOHIDServiceClientRef buttons, const struct hakios_touch *t)
+  * the kernel stamped it, when this thread had it, when the event system had the event -- in
+  * microseconds of mach_absolute_time, the kernel's own time (tools/latency.py).
+  */
+-static bool touch_latency;
+-static mach_timebase_info_data_t timebase;
+ 
+ static uint64_t
+ micros(uint64_t absolute)
+@@ -900,6 +924,52 @@ micros(uint64_t absolute)
+ 	return absolute * timebase.numer / timebase.denom / 1000;
+ }
+ 
++/* where the input thread stands, and what it holds so far: the timer below reads these out because
++ * the thread itself may be blocked inside one of the calls and so cannot tell us */
++static volatile int input_stage;
++static volatile int input_client_type = -1;
++static volatile int input_descriptor = -1;
++static volatile IOHIDServiceClientRef input_screen_made, input_buttons_made;
++
++static const char *
++input_stage_name(int stage)
++{
++	switch (stage) {
++		case 0: return "before the open";
++		case 1: return "inside the open of the touch device";
++		case 2: return "the device is open, waiting for the event server to start";
++		case 3: return "inside IOHIDEventSystemClientCreateWithType";
++		case 4: return "asking the client to make the touch screen service";
++		case 5: return "the client answered, no service yet";
++		case 6: return "the services are made, reading touches";
++		case 7: return "the thread gave up: no service at all";
++		default: return "?";
++	}
++}
++
++static void
++input_watch(void)
++{
++	say("hakios: input: %s(%d) stage %d (%s), client of type %d, device %d, screen %p, buttons %p\n",
++	    getprogname(), getpid(), input_stage, input_stage_name(input_stage), input_client_type,
++	    input_descriptor, (void *) input_screen_made, (void *) input_buttons_made);
++}
++
++static void
++input_watch_start(void)
++{
++	dispatch_source_t timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0,
++	    dispatch_queue_create("redwood.input.watch", NULL));
++
++	if (timer == NULL) {
++		return;
++	}
++	dispatch_source_set_timer(timer, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC),
++	    10 * NSEC_PER_SEC, NSEC_PER_SEC);
++	dispatch_source_set_event_handler(timer, ^{ input_watch(); });
++	dispatch_activate(timer);
++}
++
+ static void *
+ input_thread(__unused void *arg)
+ {
+@@ -911,6 +981,9 @@ input_thread(__unused void *arg)
+ 	int device;
+ 
+ 	pthread_setname_np("redwood input");
++	input_stage = 0;
++	say("hakios: input: the thread has started\n");
++	input_watch_start();
+ 	{
+ 		char arguments[1024] = "";
+ 		size_t size = sizeof(arguments) - 1;
+@@ -920,15 +993,24 @@ input_thread(__unused void *arg)
+ 		}
+ 		mach_timebase_info(&timebase);
+ 	}
++	input_stage = 1;
+ 	device = open(HAKIOS_TOUCH_DEVICE, O_RDONLY);
++	input_descriptor = device;
+ 	if (device < 0) {
+ 		say("hakios: input: %s: %s\n", HAKIOS_TOUCH_DEVICE, strerror(errno));
+ 		return NULL;
+ 	}
++	say("hakios: input: %s is descriptor %d, waiting three seconds\n", HAKIOS_TOUCH_DEVICE, device);
++	input_stage = 2;
+ 	sleep(3);                       /* let backboardd get as far as starting its event server */
+ 	for (unsigned i = 0; screen == NULL && i < sizeof(types) / sizeof(types[0]); i++) {
+ 		/* this waits until the server (this very program) answers */
++		say("hakios: input: asking for a client of type %d\n", types[i]);
++		input_client_type = types[i];
++		input_stage = 3;
+ 		client = IOHIDEventSystemClientCreateWithType(NULL, types[i], NULL);
++		input_stage = 4;
++		say("hakios: input: the client of type %d came back as %p\n", types[i], (void *) client);
+ 		if (client == NULL) {
+ 			say("hakios: input: no HID client of type %d\n", types[i]);
+ 			continue;
+@@ -942,42 +1024,68 @@ input_thread(__unused void *arg)
+ 	if (screen != NULL) {
+ 		buttons = make_service(client, "HakiOS buttons", HID_PAGE_CONSUMER, HID_USAGE_CONSUMER_CONTROL, false);
+ 	}
++	input_screen_made = screen;
++	input_buttons_made = buttons;
++	input_stage = (screen != NULL) ? 6 : 5;
+ 	say("hakios: input: touch screen service %p, buttons %p\n", (void *)screen, (void *)buttons);
+ 	dispatch_semaphore_signal(input_services_made); /* see wait_for_als_arrival() */
+ 	if (screen == NULL) {
++		input_stage = 7;
+ 		return NULL;
+ 	}
+ 
+-	while (read(device, &t, sizeof(t)) == (ssize_t)sizeof(t)) {
++	/*
++	 * A batch, not one record per call: each turn through the kernel costs the only core we have
++	 * more than the record itself does, and a reader that lags hands iOS a gesture that began
++	 * seconds ago. The kernel fills whatever the buffer can take.
++	 */
++	struct hakios_touch batch[64];
++	ssize_t got;
++
++	while ((got = read(device, batch, sizeof(batch))) >= (ssize_t)sizeof(batch[0])) {
+ 		uint64_t read_at = mach_absolute_time();
+ 
+-		if (count++ < 4) {
+-			say("hakios: input: sample type %u finger %u at %u %u\n", t.type, t.finger, t.x, t.y);
+-		}
+-		if (t.type > HAKIOS_TOUCH_UP) {
+-			if (buttons != NULL) {
+-				send_button(buttons, &t);
+-			}
+-		} else if (t.type == HAKIOS_TOUCH_DOWN && (touch_mode & 0xff) == TOUCH_MODE_WAKE && buttons != NULL) {
++		for (ssize_t b = 0; b + (ssize_t)sizeof(batch[0]) <= got; b += (ssize_t)sizeof(batch[0])) {
+ 			/*
+-			 * The display is off and a tap is to wake it. The lock button is what wakes it here:
+-			 * press it for the finger, and keep the rest of this touch to ourselves.
++			 * A record number, not a byte offset: the loop counts bytes because that is what a read
++			 * answers with, and the batch is an array of records. The two were once the same
++			 * variable, and the reader went off the end of the batch into the stack under it.
+ 			 */
+-			struct hakios_touch press = { .time = t.time, .type = HAKIOS_BUTTON_DOWN, .finger = HAKIOS_BUTTON_LOCK };
+-
+-			send_button(buttons, &press);
+-			press.type = HAKIOS_BUTTON_UP;
+-			send_button(buttons, &press);
+-			waking |= 1u << (t.finger & 31);
+-		} else if (waking & (1u << (t.finger & 31))) {
+-			if (t.type == HAKIOS_TOUCH_UP) {
+-				waking &= ~(1u << (t.finger & 31));
++			t = ((struct hakios_touch *) ((char *) batch + b))[0];
++			if (t.time == 0 || t.type > HAKIOS_BUTTON_UP) {
++				say("hakios: input: %u of the %zd bytes read from %s are not a record: type %u, stamp %llu\n",
++				    (unsigned) b, got, HAKIOS_TOUCH_DEVICE, t.type, (unsigned long long) t.time);
++				break;
+ 			}
+-		} else {
+-			send_touch(screen, &t);
+-			if (touch_latency) {
+-				say("tl: i %u posted %llu read %llu sent %llu\n", t.type, micros(t.time), micros(read_at),
+-				    micros(mach_absolute_time()));
++
++			if (count++ < 4) {
++				say("hakios: input: sample type %u finger %u at %u %u\n", t.type, t.finger, t.x, t.y);
++			}
++			if (t.type > HAKIOS_TOUCH_UP) {
++				if (buttons != NULL) {
++					send_button(buttons, &t);
++				}
++			} else if (t.type == HAKIOS_TOUCH_DOWN && (touch_mode & 0xff) == TOUCH_MODE_WAKE && buttons != NULL) {
++				/*
++				 * The display is off and a tap is to wake it. The lock button is what wakes it here:
++				 * press it for the finger, and keep the rest of this touch to ourselves.
++				 */
++				struct hakios_touch press = { .time = t.time, .type = HAKIOS_BUTTON_DOWN, .finger = HAKIOS_BUTTON_LOCK };
++
++				send_button(buttons, &press);
++				press.type = HAKIOS_BUTTON_UP;
++				send_button(buttons, &press);
++				waking |= 1u << (t.finger & 31);
++			} else if (waking & (1u << (t.finger & 31))) {
++				if (t.type == HAKIOS_TOUCH_UP) {
++					waking &= ~(1u << (t.finger & 31));
++				}
++			} else {
++				send_touch(screen, &t);
++				if (touch_latency) {
++					say("tl: i %u posted %llu read %llu sent %llu\n", t.type, micros(t.time), micros(read_at),
++					    micros(mach_absolute_time()));
++				}
+ 			}
+ 		}
+ 	}

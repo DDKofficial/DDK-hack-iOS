@@ -1,0 +1,12 @@
+--- a/src/gallium/drivers/freedreno/a6xx/fd6_gmem.cc
++++ b/src/gallium/drivers/freedreno/a6xx/fd6_gmem.cc
+@@ -374,7 +374,9 @@ use_hw_binning(struct fd_batch *batch)
+    if ((gmem->maxpw * gmem->maxph) > 32)
+       return false;
+ 
+-   return fd_binning_enabled && ((gmem->nbins_x * gmem->nbins_y) >= 2) &&
++   /* The A660 CP_SET_MODE stall makes the hardware-binning pass unsafe here. */
++   return batch->ctx->screen->gpu_id != 660 && fd_binning_enabled &&
++          ((gmem->nbins_x * gmem->nbins_y) >= 2) &&
+           (batch->num_draws > 0);
+ }

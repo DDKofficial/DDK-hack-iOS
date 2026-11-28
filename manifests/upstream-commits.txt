@@ -1,0 +1,6 @@
+component | commit | origin
+HakiOS (kernel, userland, xnuloader) | 63fc2b4633bac3af8e57dadab9f5a8d4cb940438 | https://github.com/oosexgang/hakios-xnu-kernel
+Mu-Silicium | e51cd877e31c8fbb322032dc4cb6715e83d25ad3 | https://github.com/Project-Silicium/Mu-Silicium.git
+Mu_Basecore | cfb93724a06ff86ff5ba971413368a7809ee42a5 | https://github.com/microsoft/mu_basecore.git
+Device-Binaries (local checkout reference) | a1501e0c2e642d6ac0d8f52c85af2a67b75a7799 | https://github.com/Project-Silicium/Device-Binaries.git
+Silicium-ACPI (local checkout, differs from Mu-Silicium gitlink) | 8c4cdc43abf23cffdeb588621126253bb2c559da | https://github.com/Project-Silicium/Silicium-ACPI.git
