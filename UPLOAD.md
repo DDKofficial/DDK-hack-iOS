@@ -4,7 +4,7 @@
 
 | 上传位置 | 文件 | 用途 |
 | --- | --- | --- |
-| 仓库根目录 | `README.md`、`UPLOAD.md`、`.gitignore` | 项目介绍、上传清单和二进制忽略规则 |
+| 仓库根目录 | `README.md`、`UPLOAD.md`、`.gitignore`、`.gitattributes` | 项目介绍、上传清单、二进制忽略规则和换行符保护 |
 | 仓库 | `device/` | MIX 4 设备层、SM8350 配置 |
 | 仓库 | `patches/` | XNU、触摸、A660、用户态、加载器、Mu-Silicium、Mu_Basecore 和 Mesa 源码差异 |
 | 仓库 | `uefi-overlay/` | Odin UEFI 平台新增源码和配置 |
