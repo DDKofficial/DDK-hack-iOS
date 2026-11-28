@@ -8,5 +8,6 @@
 - [设备实测与下一步](docs/STATUS.md)
 - [GitHub 上传清单](UPLOAD.md)
 - [上游许可证和声明](licenses/)
+- [NOTICE：许可证映射与保留声明](NOTICE)
 
 设备端测试使用 `fastboot boot` 临时加载实验镜像。历史 `userdata` 原始写入方案覆盖 Android `/data` 的底层区间，请勿用该方案复现实验。
